@@ -4,33 +4,41 @@
  * @module zmodem2-js/crc
  */
 
-/**
- * Performs a single byte update for CRC-16-XMODEM.
- */
-function crc16Update (crc: number, byte: number): number {
-  crc ^= (byte & 0xFF) << 8
-  for (let i = 0; i < 8; i++) {
-    if ((crc & 0x8000) !== 0) {
-      crc = ((crc << 1) ^ 0x1021) & 0xFFFF
-    } else {
-      crc = (crc << 1) & 0xFFFF
-    }
+const crc16Table = new Uint16Array(256)
+const crc32Table = new Uint32Array(256)
+for (let byte = 0; byte < 256; byte++) {
+  let c16 = byte << 8
+  let c32 = byte
+  for (let bit = 0; bit < 8; bit++) {
+    c16 = (c16 & 0x8000) !== 0 ? (c16 << 1) ^ 0x1021 : c16 << 1
+    c32 = (c32 & 1) !== 0 ? (c32 >>> 1) ^ 0xEDB88320 : c32 >>> 1
   }
-  return crc
+  crc16Table[byte] = c16
+  crc32Table[byte] = c32
 }
 
-/**
- * Performs a single byte update for CRC-32-ISO-HDLC.
- */
+function crc16Update (crc: number, byte: number): number {
+  return ((crc << 8) & 0xFFFF) ^ crc16Table[((crc >>> 8) ^ byte) & 0xFF]
+}
+
 function crc32Update (crc: number, byte: number): number {
-  crc ^= (byte & 0xFF)
-  for (let i = 0; i < 8; i++) {
-    if ((crc & 1) !== 0) {
-      crc = ((crc >>> 1) ^ 0xEDB88320) >>> 0
-    } else {
-      crc = (crc >>> 1) >>> 0
-    }
+  return (crc >>> 8) ^ crc32Table[(crc ^ byte) & 0xFF]
+}
+
+// Each table advances one byte's contribution by another eight zero bits.
+const crc32By1 = crc32Table.map(crc => crc32Update(crc, 0))
+const crc32By2 = crc32By1.map(crc => crc32Update(crc, 0))
+const crc32By3 = crc32By2.map(crc => crc32Update(crc, 0))
+
+function updateCrc32Block (crc: number, data: Uint8Array): number {
+  let i = 0
+  for (; i + 4 <= data.length; i += 4) {
+    crc = crc32By3[(crc ^ data[i]) & 0xFF] ^
+      crc32By2[((crc >>> 8) ^ data[i + 1]) & 0xFF] ^
+      crc32By1[((crc >>> 16) ^ data[i + 2]) & 0xFF] ^
+      crc32Table[(crc >>> 24) ^ data[i + 3]]
   }
+  for (; i < data.length; i++) crc = crc32Update(crc, data[i])
   return crc
 }
 
@@ -53,11 +61,7 @@ export function crc16Xmodem (data: Uint8Array): number {
  * @returns The CRC-32-ISO-HDLC checksum
  */
 export function crc32IsoHdlc (data: Uint8Array): number {
-  let crc = 0xFFFFFFFF
-  for (let i = 0; i < data.length; i++) {
-    crc = crc32Update(crc, data[i])
-  }
-  return (crc ^ 0xFFFFFFFF) >>> 0
+  return (updateCrc32Block(0xFFFFFFFF, data) ^ 0xFFFFFFFF) >>> 0
 }
 
 /**
@@ -85,9 +89,11 @@ export class Crc16 {
    * @param data - The data to update with
    */
   update (data: Uint8Array): void {
-    for (const byte of data) {
-      this.updateByte(byte)
+    let crc = this.crc
+    for (let i = 0; i < data.length; i++) {
+      crc = crc16Update(crc, data[i])
     }
+    this.crc = crc
   }
 
   /**
@@ -132,9 +138,7 @@ export class Crc32 {
    * @param data - The data to update with
    */
   update (data: Uint8Array): void {
-    for (const byte of data) {
-      this.updateByte(byte)
-    }
+    this.crc = updateCrc32Block(this.crc, data)
   }
 
   /**

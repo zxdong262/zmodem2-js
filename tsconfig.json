@@ -3,7 +3,7 @@
     "target": "ES2022",
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
-    "lib": ["ES2022"],
+    "lib": ["ES2022", "DOM"],
     "strict": true,
     "esModuleInterop": true,
     "skipLibCheck": true,
@@ -16,7 +16,7 @@
     "types": ["node"],
     "jsx": "react-jsx"
   },
-  "include": ["src/**/*", "test/**/*", "demo/**/*.ts", "e2e/**/*.ts", "scripts/**/*", "*.ts"],
+  "include": ["src/**/*", "test/**/*", "build/*.ts", "*.ts"],
   "exclude": ["node_modules", "dist", "temp"],
   "ts-node": {
     "esm": true

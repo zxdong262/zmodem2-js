@@ -19,17 +19,44 @@ jobs:
           node-version: '24'
           cache: npm
       - run: npm ci
+      - run: npm run typecheck
+      - run: npm run lint
       - run: npm test
       - run: npm run build
-      - run: node --test test/integration/empty-batch.test.mjs
+      - run: sudo apt-get update && sudo apt-get install -y lrzsz
+      - run: npm run test:integration
       - run: npm pack --pack-destination "$RUNNER_TEMP" && mv "$RUNNER_TEMP"/zmodem2-*.tgz "$RUNNER_TEMP/package.tgz"
       - uses: actions/upload-artifact@v4
         with:
           name: package
           path: ${{ runner.temp }}/package.tgz
 
-  publish:
+  node16:
     needs: test
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        node: ['16.0.0', '16.20.2']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: package
+          path: ${{ runner.temp }}/zmodem-artifact
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - run: sudo apt-get update && sudo apt-get install -y lrzsz
+      - name: Run real transfers from the packed package
+        run: |
+          consumer=$(mktemp -d)
+          cp test/integration/{native-session,native-transfers,runtime}.mjs "$consumer"
+          cd "$consumer"
+          npm install --no-save --ignore-scripts "$RUNNER_TEMP/zmodem-artifact/package.tgz"
+          node runtime.mjs
+
+  publish:
+    needs: [test, node16]
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:

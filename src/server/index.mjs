@@ -120,14 +120,12 @@ function getAuthConfig () {
 }
 
 function getSshConfig () {
-  const r = {
+  return {
     host: SSH_HOST,
     port: SSH_PORT,
     username: SSH_USER,
     ...getAuthConfig()
   }
-  console.log('SSH config:', r)
-  return r
 }
 
 // Test SSH connection on startup
@@ -143,9 +141,16 @@ testSsh.on('error', (err) => {
 testSsh.connect(getSshConfig())
 
 app.ws('/terminal', (ws, req) => {
+  const origin = req.headers.origin
+  if (origin && !/^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:[0-9]+)?$/.test(origin)) {
+    ws.close(1008, 'Unsupported origin')
+    return
+  }
   const clientIp = req.connection.remoteAddress
   logToServer(`WebSocket connection established from: ${clientIp}`)
 
+  // Keep early terminal input in the transport until the SSH shell is ready.
+  req.socket.pause()
   const ssh = new Client()
 
   ssh.on('ready', () => {
@@ -165,23 +170,18 @@ app.ws('/terminal', (ws, req) => {
 
       logToServer('SSH shell opened')
 
-      ws.on('message', (data) => {
-        const msgStr = data.toString()
-        try {
-          const parsed = JSON.parse(msgStr)
-          if (parsed.type === 'log') {
-            // Log client messages to web log file
-            const level = parsed.level || 'INFO'
-            logToWeb(parsed.message, level)
-            return
-          }
-        } catch {}
-        // Send all other data as binary to SSH stream
-        stream.write(data)
+      ws.on('message', data => {
+        if (!stream.write(data)) req.socket.pause()
       })
+      stream.on('drain', () => req.socket.resume())
+      req.socket.resume()
 
       stream.on('data', (data) => {
-        ws.send(data)
+        stream.pause()
+        ws.send(data, err => {
+          if (err) ssh.end()
+          else stream.resume()
+        })
       })
 
       stream.on('close', () => {
@@ -214,7 +214,7 @@ app.ws('/terminal', (ws, req) => {
   })
 })
 
-app.listen(8081, () => {
+app.listen(8081, '127.0.0.1', () => {
   logToServer('Server running on port 8081')
   logToServer(`Server log file: ${SERVER_LOG_FILE}`)
   logToServer(`Web log file: ${WEB_LOG_FILE}`)

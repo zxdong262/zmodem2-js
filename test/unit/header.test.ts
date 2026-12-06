@@ -179,3 +179,19 @@ describe('decodeHeader', () => {
     expect(decoded.count).toBe(original.count)
   })
 })
+
+it('rejects a non-hex digit even when parseInt would preserve the checksum', () => {
+  const bytes = new TextEncoder().encode('0g000000000000')
+  expect(() => decodeHeader(Encoding.ZHEX, bytes)).toThrow('Malformed header')
+})
+
+it('requires four flag bytes and checks binary checksums at the supplied view offset', () => {
+  expect(() => new Header(Encoding.ZBIN, Frame.ZACK, new Uint8Array(3))).toThrow('Malformed header')
+  for (const encoding of [Encoding.ZBIN, Encoding.ZBIN32]) {
+    const wire = new Header(encoding, Frame.ZRQINIT).encode()
+    const view = wire.subarray(3)
+    expect(decodeHeader(encoding, view).frame).toBe(Frame.ZRQINIT)
+    view[view.length - 1] ^= 1
+    expect(() => decodeHeader(encoding, view)).toThrow('Unexpected CRC')
+  }
+})

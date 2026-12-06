@@ -44,6 +44,7 @@ class LogSender {
   }
 
   enqueue (level: string, message: string): void {
+    if (this.queue.length === this.MAX_QUEUE_SIZE) this.queue.shift()
     this.queue.push({ level, message })
 
     // Flush if queue is getting too large

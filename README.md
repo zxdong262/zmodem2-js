@@ -32,7 +32,6 @@ This package provides multiple output formats to suit different use cases:
 | Format | Path | Description |
 |--------|------|-------------|
 | ESM | `dist/esm/` | ES modules, tree-shakeable, no bundled dependencies |
-| CommonJS | `dist/cjs/` | CommonJS modules, no bundled dependencies |
 | CommonJS Full | `dist/cjs-full/` | CommonJS bundle with all code in a single file |
 | Browser | `dist/browser/` | IIFE format for direct browser usage |
 
@@ -71,7 +70,7 @@ const receiver = new Receiver()
 For environments where you want all code bundled in a single file:
 
 ```javascript
-const zmodem2 = require('zmodem2/cjs-full')
+const zmodem2 = require('zmodem2')
 
 const { Sender, Receiver } = zmodem2
 
@@ -108,75 +107,32 @@ Handles sending files via ZMODEM protocol.
 
 ```javascript
 const sender = new Sender()
-
-// Get bytes to send over the wire
-const outgoingBytes = sender.drainOutgoing()
-
-// After writing bytes, advance the state
-sender.advanceOutgoing()
-
-// Feed incoming bytes from the remote
-sender.feedIncoming(bytes)
-
-// Send a file
-const fileRequest = sender.pollFile()
-if (fileRequest) {
-  sender.feedFile(fileData)
+sender.startFile(name, fileData.length, mtimeMs)
+// After processing input, write drained bytes to the transport.
+const request = sender.pollFile()
+if (request) {
+  sender.feedFile(fileData.subarray(request.offset, request.offset + request.len))
 }
-
-// Check for events
-const event = sender.pollEvent()
+const outgoing = sender.drainOutgoing()
 ```
 
 #### `Receiver`
 
-Handles receiving files via ZMODEM protocol.
+Feed each chunk with `feedIncoming(bytes)` and retain the unconsumed suffix. After each call, poll events, drain verified file bytes, and send pending replies before feeding the suffix.
 
 ```javascript
-const receiver = new Receiver()
-
-// Get bytes to send over the wire
-const outgoingBytes = receiver.drainOutgoing()
-
-// After writing bytes, advance the state
-receiver.advanceOutgoing()
-
-// Feed incoming bytes from the remote
-receiver.feedIncoming(bytes)
-
-// Receive file data
 const fileBytes = receiver.drainFile()
-if (fileBytes) {
-  // Write to storage
-  receiver.advanceFile()
-}
-
-// Check for events
-const event = receiver.pollEvent()
+if (fileBytes.length) writeToStorage(fileBytes)
+const reply = receiver.drainOutgoing()
+if (reply.length) writeToTransport(reply)
 ```
 
-### Events
+Both drain methods advance their buffers. On `SenderEvent.FileComplete` or `SenderEvent.FileSkipped`, call `startFile()` for the next file or `finishSession()`. On `SessionComplete`, send the last bytes returned by `drainOutgoing()`.
 
-Both `Sender` and `Receiver` emit events through `pollEvent()`:
-
-```typescript
-enum SenderEvent {
-  Ready = 'ready',
-  FileRequest = 'fileRequest',
-  Sent = 'sent',
-  Error = 'error',
-  Complete = 'complete'
-}
-
-enum ReceiverEvent {
-  Ready = 'ready',
-  FileStart = 'fileStart',
-  FileData = 'fileData',
-  FileEnd = 'fileEnd',
-  Error = 'error',
-  Complete = 'complete'
-}
-```
+| State machine | Events from `pollEvent()` |
+| --- | --- |
+| Sender | `FileComplete`, `FileSkipped`, `SessionComplete` |
+| Receiver | `FileStart`, `FileComplete`, `SessionComplete` |
 
 ### Error Handling
 
@@ -248,8 +204,7 @@ npm run build
 
 # Build specific format
 npm run build:esm    # ESM only
-npm run build:cjs    # CommonJS only
-npm run build:types  # Declaration files only
+npm run build:cjs-full    # CommonJS only
 ```
 
 ### Build Output Structure
@@ -260,32 +215,26 @@ dist/
     index.js
     index.d.ts
     ...
-  cjs/           # CommonJS modules
-    index.cjs
-    index.d.ts
-    ...
   cjs-full/      # Bundled CommonJS
     index.cjs
-    index.d.ts
   browser/       # Browser bundle
     zmodem2.js
     zmodem2.min.js
-    index.d.ts
 ```
 
 ## Testing
 
+The published ESM and CommonJS packages support Node.js 16. CI builds on Node.js 24, then installs the tarball in a clean directory and runs native transfers on 16.0.0 and 16.20.2. To run the same transfer checks locally, build first and run `node test/integration/runtime.mjs` with the target Node version and `lrzsz` on your PATH.
+
 ```bash
-# Run unit tests
 npm test
-
-# Run integration tests
-npm run test:upload
-npm run test:download
-
-# Watch mode
-npm run test:watch
+npm run build
+npm run test:integration  # Requires local rz and sz from lrzsz
+npm run test:ssh          # Uses the SSH test account configured in .env
+npm run bench
 ```
+
+The local suite checks both directions against native processes, byte for byte. It also checks escaped-control negotiation on a link that drops raw NUL bytes and retransmission after a damaged data frame. The SSH suite requires SFTP, a PTY, and remote `rz` and `sz`. Each test creates and cleans up its own directory. The benchmark reports median times for complete 10 MiB in-memory transfers.
 
 ## License
 
@@ -323,14 +272,13 @@ This project includes a demo application to showcase ZMODEM file transfer functi
    This will start both the demo server and the development server for the client.
 
 4. **Access the demo**:
-   Open your browser and navigate to `http://localhost:5173` to access the demo client.
+   Open your browser and navigate to `http://localhost:3001` to access the demo client.
 
 ### Demo Features
 
 - **Terminal Emulation**: Full terminal emulation through SSH connection
 - **ZMODEM File Transfer**: Support for both sending and receiving files using ZMODEM protocol
 - **WebSocket Communication**: Real-time communication between client and server
-- **WASM Support**: Uses WebAssembly for high-performance CRC calculations
 
 ### Demo Server Code
 

@@ -1,15 +1,23 @@
-import { Terminal, IDisposable } from '@xterm/xterm'
-import { Receiver, Sender, SenderEvent, ReceiverEvent } from 'zmodem2-js'
+import type { Terminal } from '@xterm/xterm'
+import { decodeHeader, Encoding, Frame, Header, Receiver, Sender, SenderEvent, ReceiverEvent, ZmodemError } from '../../lib/index.js'
 
-export default class AddonZmodemWasm {
-  _disposables: IDisposable[] = []
+const HEX_TRAILER = [0x0d, 0x0a, 0x11]
+
+export default class ZmodemAddon {
   socket: WebSocket | null = null
   term: Terminal | null = null
   receiver: Receiver | null = null
   sender: Sender | null = null
-  wasmInitialized = false
   onDetect: ((type: 'receive' | 'send') => void) | null = null
-  isPickingFile = false
+  onOfferEnded: (() => void) | null = null
+  private uploadOffer: Uint8Array | null = null
+  private trailerOffset = HEX_TRAILER.length
+  private closingOO = false
+  private pendingO = false
+  private closingTimer?: ReturnType<typeof setTimeout>
+  private prefixTimer?: ReturnType<typeof setTimeout>
+  private displayedPrefix = 0
+  private detectionPrefix: Uint8Array = new Uint8Array(0)
 
   // FIX: Add a flag to prevent concurrent reads
   _reading = false
@@ -30,10 +38,6 @@ export default class AddonZmodemWasm {
 
   // Debug mode - set to true to enable verbose logging
   readonly DEBUG = false
-
-  constructor () {
-    void this.initWasm()
-  }
 
   formatFileSize (bytes: number): string {
     if (bytes === 0) return '0 B'
@@ -63,55 +67,23 @@ export default class AddonZmodemWasm {
   }
 
   createProgressBar (percent: number, width: number): string {
-    const filled = Math.round((percent / 100) * width)
+    const filled = Math.max(0, Math.min(width, Math.round((percent / 100) * width)))
     const empty = width - filled
     return '='.repeat(filled) + '-'.repeat(empty)
-  }
-
-  /**
-   * Send log to server via WebSocket
-   */
-  sendLogToServer (level: string, ...args: unknown[]): void {
-    const message = args.map(a => {
-      if (typeof a === 'object') {
-        try {
-          return JSON.stringify(a)
-        } catch {
-          return String(a)
-        }
-      }
-      return String(a)
-    }).join(' ')
-
-    if ((this.socket != null) && this.socket.readyState === WebSocket.OPEN) {
-      try {
-        this.socket.send(JSON.stringify({ type: 'log', level, message }))
-      } catch {
-        // Ignore send errors
-      }
-    }
   }
 
   debug (...args: unknown[]): void {
     if (this.DEBUG) {
       console.log('[ZMODEM]', ...args)
-      this.sendLogToServer('DEBUG', ...args)
     }
   }
 
   info (...args: unknown[]): void {
     console.log('[ZMODEM]', ...args)
-    this.sendLogToServer('INFO', ...args)
   }
 
   error (...args: unknown[]): void {
     console.error('[ZMODEM ERROR]', ...args)
-    this.sendLogToServer('ERROR', ...args)
-  }
-
-  async initWasm (): Promise<void> {
-    this.wasmInitialized = true
-    this.info('JS initialized')
   }
 
   activate (terminal: Terminal): void {
@@ -122,19 +94,26 @@ export default class AddonZmodemWasm {
     this.receiver = null
     this.sender = null
     this._fileBuffer = null
-    this._disposables.forEach(d => d.dispose())
-    this._disposables = []
+    this.clearDetection()
+    this.clearClosing()
+    this.uploadOffer = null
+    this.onOfferEnded = null
+    this.sendingFile = null
+    this.currentFile = null
+    this.socket = null
+    this.term = null
   }
 
-  zmodemAttach (ctx: { socket: WebSocket, term: Terminal, onDetect?: (type: 'receive' | 'send') => void }): void {
+  zmodemAttach (ctx: { socket: WebSocket, term: Terminal, onDetect?: (type: 'receive' | 'send') => void, onOfferEnded?: () => void }): void {
     this.socket = ctx.socket
     this.term = ctx.term
     this.socket.binaryType = 'arraybuffer'
     if (ctx.onDetect != null) this.onDetect = ctx.onDetect
+    this.onOfferEnded = ctx.onOfferEnded ?? null
     this.info('zmodemAttach called')
   }
 
-  consume (data: ArrayBuffer | string): void {
+  consume (data: ArrayBuffer | Uint8Array | string): void {
     try {
       this._consumeInternal(data)
     } catch (e) {
@@ -146,13 +125,7 @@ export default class AddonZmodemWasm {
     }
   }
 
-  _consumeInternal (data: ArrayBuffer | string): void {
-    if (!this.wasmInitialized) {
-      if (typeof data === 'string') this.term?.write(data)
-      else this.term?.write(new Uint8Array(data))
-      return
-    }
-
+  _consumeInternal (data: ArrayBuffer | Uint8Array | string): void {
     if (this.receiver !== null) {
       this.handleReceiver(data)
       return
@@ -164,57 +137,146 @@ export default class AddonZmodemWasm {
     }
 
     if (typeof data === 'string') {
-      this.term?.write(data)
+      if (this.pendingO) this.writeTerminal(Uint8Array.of(0x4f))
+      this.clearClosing()
+      this.trailerOffset = HEX_TRAILER.length
+      this.writeTerminal(this.detectionPrefix.subarray(this.displayedPrefix))
+      this.clearDetection()
+      this.writeTerminal(data)
       return
     }
 
-    const u8 = new Uint8Array(data)
-
-    // Detection: ** + \x18 + B (ZHEX)
-    let foundIdx = -1
-    for (let i = 0; i < u8.length - 3; i++) {
-      if (u8[i] === 0x2a && u8[i + 1] === 0x2a && u8[i + 2] === 0x18 && u8[i + 3] === 0x42) {
-        foundIdx = i
-        break
-      }
-    }
-
-    if (foundIdx >= 0) {
-      // Check next 2 bytes for Frame Type (Hex Encoded)
-      // ZRQINIT = 00 (0x30 0x30) -> Receiver
-      // ZRINIT  = 01 (0x30 0x31) -> Sender
-      if (foundIdx + 5 < u8.length) {
-        const typeHex1 = u8[foundIdx + 4]
-        const typeHex2 = u8[foundIdx + 5]
-
-        if (typeHex1 === 0x30 && typeHex2 === 0x30) {
-          this.info('ZRQINIT detected (Receive)')
-          if (foundIdx > 0) {
-            this.term?.write(u8.subarray(0, foundIdx))
-          }
-          this.startReceiver(u8.subarray(foundIdx))
-          return
-        } else if (typeHex1 === 0x30 && typeHex2 === 0x31) {
-          this.info('ZRINIT detected (Send)')
-          if (!this.isPickingFile) {
-            this.isPickingFile = true
-            this.onDetect?.('send')
-          }
+    let bytes = data instanceof Uint8Array ? data : new Uint8Array(data)
+    bytes = bytes.subarray(this.skipTrailer(bytes, 0))
+    if (this.closingOO && bytes.length > 0) {
+      if (!this.pendingO && bytes[0] === 0x4f) {
+        this.pendingO = true
+        bytes = bytes.subarray(1)
+        if (bytes.length === 0) {
+          this.closingTimer = setTimeout(() => {
+            this.writeTerminal(Uint8Array.of(0x4f))
+            this.clearClosing()
+          }, 150)
           return
         }
       }
-
-      // Fallback if not sure
-      this.term?.write(u8)
-    } else {
-      this.term?.write(u8)
+      if (this.pendingO) {
+        if (bytes[0] === 0x4f) bytes = bytes.subarray(1)
+        else this.writeTerminal(Uint8Array.of(0x4f))
+      }
+      this.clearClosing()
     }
+    let displayed = this.displayedPrefix
+    if (this.detectionPrefix.length > 0) {
+      const combined = new Uint8Array(this.detectionPrefix.length + bytes.length)
+      combined.set(this.detectionPrefix)
+      combined.set(bytes, this.detectionPrefix.length)
+      bytes = combined
+      this.clearDetection()
+    }
+
+    const prefix = [0x2a, 0x2a, 0x18, 0x42, 0x30]
+    for (let i = 0; i < bytes.length; i++) {
+      if (bytes[i] !== prefix[0]) continue
+      const available = bytes.length - i
+      let matched = 1
+      while (matched < prefix.length && matched < available && bytes[i + matched] === prefix[matched]) matched++
+      const headerEnd = i + 4 + Header.readSize(Encoding.ZHEX)
+      if (matched === available ||
+        (matched === prefix.length && (bytes[i + matched] === 0x30 || bytes[i + matched] === 0x31) && headerEnd > bytes.length)) {
+        this.writeTerminal(bytes.subarray(displayed, i))
+        this.holdPrefix(bytes.slice(i), Math.max(0, displayed - i))
+        return
+      }
+      if (matched !== prefix.length || (bytes[i + matched] !== 0x30 && bytes[i + matched] !== 0x31)) continue
+      let frame: Frame
+      try {
+        frame = decodeHeader(Encoding.ZHEX, bytes.subarray(i + 4, headerEnd)).frame
+      } catch (error) {
+        if (error instanceof ZmodemError) continue
+        throw error
+      }
+      this.writeTerminal(bytes.subarray(displayed, i))
+      if (frame === Frame.ZRQINIT) {
+        this.endOffer()
+        this.startReceiver(bytes.subarray(i))
+        return
+      }
+
+      const firstOffer = this.uploadOffer === null
+      this.uploadOffer = bytes.slice(i, headerEnd)
+      if (firstOffer) this.onDetect?.('send')
+      this.trailerOffset = 0
+      displayed = this.skipTrailer(bytes, headerEnd)
+      i = displayed - 1
+    }
+    this.writeTerminal(bytes.subarray(displayed))
+  }
+
+  private skipTrailer (bytes: Uint8Array, offset: number): number {
+    while (this.trailerOffset < HEX_TRAILER.length && offset < bytes.length) {
+      const expected = HEX_TRAILER[this.trailerOffset++]
+      if (bytes[offset] === expected || (expected === 0x0a && bytes[offset] === 0x8a)) offset++
+    }
+    return offset
+  }
+
+  private clearClosing (): void {
+    clearTimeout(this.closingTimer)
+    this.closingOO = false
+    this.pendingO = false
+  }
+
+  private clearDetection (): void {
+    clearTimeout(this.prefixTimer)
+    this.detectionPrefix = new Uint8Array(0)
+    this.displayedPrefix = 0
+  }
+
+  private holdPrefix (prefix: Uint8Array, displayed: number): void {
+    this.detectionPrefix = prefix
+    this.displayedPrefix = displayed
+    // Show an idle shell's trailing '*' while retaining the bytes in case a
+    // slow link delivers the rest of a valid header after the echo is visible.
+    this.prefixTimer = setTimeout(() => {
+      this.term?.write(prefix.subarray(displayed))
+      this.displayedPrefix = prefix.length
+    }, 150)
+  }
+
+  private writeTerminal (data: Uint8Array | string): void {
+    if (data.length === 0) return
+    this.endOffer()
+    this.term?.write(data)
+  }
+
+  private endOffer (): void {
+    if (this.uploadOffer === null) return
+    this.uploadOffer = null
+    this.onOfferEnded?.()
+  }
+
+  cancelFileSelection (): void {
+    if (this.uploadOffer === null) return
+    this.endOffer()
+    // CAN cancels a waiting rz even if it never sends another header.
+    this.socket?.send(new Uint8Array(8).fill(0x18))
   }
 
   async sendFile (file: File): Promise<void> {
-    this.isPickingFile = false
+    const offer = this.uploadOffer
+    const sender = new Sender(offer === null)
+    if (offer !== null) sender.feedIncoming(offer)
+    try {
+      sender.startFile(file.name, file.size, file.lastModified)
+    } catch (e) {
+      this.error('Failed to start sender', e)
+      this.term?.writeln('\r\nZMODEM: Failed to start send - ' + String(e))
+      return
+    }
+    this.endOffer()
     this.sendingFile = file
-    this.sender = new Sender()
+    this.sender = sender
     this._reading = false
     this._fileBuffer = null
     this._fileBufferOffset = 0
@@ -225,25 +287,20 @@ export default class AddonZmodemWasm {
 
     this.info(`Starting Sender for ${file.name} (${file.size} bytes)`)
     this.term?.writeln(`\r\nZMODEM: Sending ${file.name} (${this.formatFileSize(file.size)})...`)
-    try {
-      this.sender.startFile(file.name, file.size)
-      this.pumpSender()
-    } catch (e) {
-      this.error('Failed to start sender', e)
-      this.term?.writeln('\r\nZMODEM: Failed to start send - ' + String(e))
-      this.sender = null
-    }
+    this.pumpSender()
   }
 
   handleSender (data: ArrayBuffer | Uint8Array | string): void {
     if (this.sender === null) return
-    const u8 = typeof data === 'string' ? new TextEncoder().encode(data) : new Uint8Array(data)
+    const u8 = typeof data === 'string' ? new TextEncoder().encode(data) : (data instanceof Uint8Array ? data : new Uint8Array(data))
 
     let offset = 0
-    let loopCount = 0
 
-    while (offset < u8.length && loopCount++ < 1000) {
-      if (this.sender === null) break
+    while (offset < u8.length) {
+      if (this.sender === null) {
+        this._consumeInternal(u8.subarray(offset))
+        break
+      }
       try {
         const chunk = u8.subarray(offset)
         const consumed = this.sender.feedIncoming(chunk)
@@ -255,7 +312,7 @@ export default class AddonZmodemWasm {
         // If we didn't consume input and didn't generate output/events, we are stuck.
         if (consumed === 0 && !drained) {
           // But maybe the sender is just waiting for file data and can't consume more ACKs?
-          if (loopCount > 1) this.debug('Sender stuck: 0 consumed, 0 drained')
+          this.debug('Sender stuck: 0 consumed, 0 drained')
           break
         }
       } catch (e) {
@@ -315,7 +372,7 @@ export default class AddonZmodemWasm {
             this.sender.feedFile(chunk)
             this.debug(`Fed ${chunk.length} bytes from buffer`)
 
-            this.bytesTransferred += chunk.length
+            this.bytesTransferred = start + chunk.length
             if (this.sendingFile != null) {
               this.updateProgress(this.bytesTransferred, this.sendingFile.size)
             }
@@ -362,8 +419,14 @@ export default class AddonZmodemWasm {
           const avgSpeed = elapsed > 0 ? Math.round(this.bytesTransferred / elapsed) : 0
           this.term?.writeln(`\r\nZMODEM: File sent. Total: ${this.formatFileSize(this.bytesTransferred)} in ${elapsed.toFixed(1)}s (${this.formatSpeed(avgSpeed)})`)
           this.sender.finishSession()
+          outgoingChunks.push(this.sender.drainOutgoing())
+        } else if (event === SenderEvent.FileSkipped) {
+          this.term?.writeln('\r\nZMODEM: Receiver skipped the file.')
+          this.sender.finishSession()
+          outgoingChunks.push(this.sender.drainOutgoing())
         } else if (event === SenderEvent.SessionComplete) {
           this.term?.writeln('\r\nZMODEM: Session complete.')
+          this.trailerOffset = 0
           this.sender = null
           this.sendingFile = null
           this._fileBuffer = null
@@ -386,6 +449,7 @@ export default class AddonZmodemWasm {
       this._reading = false
       return
     }
+    const sender = this.sender
     try {
       // Read a larger chunk to minimize I/O and async overhead
       const readSize = Math.max(length, this.BUFFER_SIZE)
@@ -394,7 +458,7 @@ export default class AddonZmodemWasm {
 
       this.debug(`Loading buffer: offset=${offset}, end=${end}, size=${end - offset}`)
       const buffer = await slice.arrayBuffer()
-      if (this.sender === null) return
+      if (this.sender !== sender) return
       const u8 = new Uint8Array(buffer)
 
       // Update buffer
@@ -410,7 +474,7 @@ export default class AddonZmodemWasm {
       this.debug(`Feeding ${chunk.length} bytes`)
       this.sender.feedFile(chunk)
 
-      this.bytesTransferred += chunk.length
+      this.bytesTransferred = offset + chunk.length
       if (this.sendingFile != null) {
         this.updateProgress(this.bytesTransferred, this.sendingFile.size)
       }
@@ -420,13 +484,14 @@ export default class AddonZmodemWasm {
 
       this.pumpSender()
     } catch (e) {
+      if (this.sender !== sender) return
       this.error('Buffer read error', e)
-
-      // Ensure we unlock on error
+      this.term?.writeln('\r\nZMODEM: File read failed - ' + String(e))
       this._reading = false
-
-      // Try to pump again to see if we can recover
-      try { this.pumpSender() } catch (_) {}
+      this.sender = null
+      this.sendingFile = null
+      this._fileBuffer = null
+      this.socket?.send(new Uint8Array(8).fill(0x18))
     }
   }
 
@@ -447,15 +512,17 @@ export default class AddonZmodemWasm {
 
   handleReceiver (data: ArrayBuffer | Uint8Array | string): void {
     if (this.receiver === null) return
-    const u8 = typeof data === 'string' ? new TextEncoder().encode(data) : new Uint8Array(data)
+    const u8 = typeof data === 'string' ? new TextEncoder().encode(data) : (data instanceof Uint8Array ? data : new Uint8Array(data))
 
     this.debug(`handleReceiver: ${u8.length} bytes`)
 
     let offset = 0
-    let loopCount = 0
 
-    while (offset < u8.length && loopCount++ < 1000) {
-      if (this.receiver === null) break
+    while (offset < u8.length) {
+      if (this.receiver === null) {
+        this._consumeInternal(u8.subarray(offset))
+        break
+      }
       try {
         const chunk = u8.subarray(offset)
         const consumed = this.receiver.feedIncoming(chunk)
@@ -465,7 +532,7 @@ export default class AddonZmodemWasm {
         const drained = this.pumpReceiver()
 
         if (consumed === 0 && !drained) {
-          if (loopCount > 1) this.debug('Receiver stuck: 0 consumed, 0 drained')
+          this.debug('Receiver stuck: 0 consumed, 0 drained')
           break
         }
       } catch (e) {
@@ -503,6 +570,8 @@ export default class AddonZmodemWasm {
           const name = this.receiver.getFileName()
           const size = this.receiver.getFileSize()
           this.term?.writeln(`\r\nZMODEM: Receiving ${name} (${this.formatFileSize(size)})...`)
+          this.bytesTransferred = 0
+          this.transferStartTime = Date.now()
           this.currentFile = { name, size, data: [] }
         } else if (event === ReceiverEvent.FileComplete) {
           const elapsed = (Date.now() - this.transferStartTime) / 1000
@@ -511,6 +580,8 @@ export default class AddonZmodemWasm {
           this.saveFile()
         } else if (event === ReceiverEvent.SessionComplete) {
           this.term?.writeln('\r\nZMODEM: Session complete.')
+          this.trailerOffset = 0
+          this.closingOO = true
           this.receiver = null
           this.currentFile = null
           return true
@@ -522,6 +593,8 @@ export default class AddonZmodemWasm {
       if (chunk !== null && chunk !== undefined && chunk.length > 0) {
         this.debug(`Drained ${chunk.length} file bytes`)
         if (this.currentFile != null) {
+          const ack = this.receiver.drainOutgoing()
+          if (ack.length > 0) this.socket?.send(ack)
           this.currentFile.data.push(chunk)
           this.bytesTransferred += chunk.length
           this.updateProgress(this.bytesTransferred, this.currentFile.size)

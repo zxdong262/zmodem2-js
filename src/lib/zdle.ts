@@ -28,6 +28,10 @@ export const ZDLE_TABLE: Uint8Array = new Uint8Array([
   0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe, 0x6d
 ])
 
+// ESCCTL also quotes C0 control characters and their high-bit counterparts.
+export const ZDLE_CONTROL_TABLE = ZDLE_TABLE.map((escaped, byte) =>
+  (byte & 0x60) === 0 ? byte ^ 0x40 : escaped)
+
 /**
  * ZMODEM unescape table - maps escaped byte values back to their original form.
  */

@@ -33,7 +33,6 @@ npm install zmodem2
 | 格式 | 路径 | 说明 |
 |------|------|------|
 | ESM | `dist/esm/` | ES 模块，支持摇树优化，无捆绑依赖 |
-| CommonJS | `dist/cjs/` | CommonJS 模块，无捆绑依赖 |
 | CommonJS Full | `dist/cjs-full/` | 所有代码打包到单一文件的 CommonJS 版本 |
 | Browser | `dist/browser/` | 供浏览器直接使用的 IIFE 格式 |
 
@@ -72,7 +71,7 @@ const receiver = new Receiver()
 适用于希望将所有代码打包到单一文件的环境：
 
 ```javascript
-const zmodem2 = require('zmodem2/cjs-full')
+const zmodem2 = require('zmodem2')
 
 const { Sender, Receiver } = zmodem2
 
@@ -109,75 +108,32 @@ const sender = new Sender()
 
 ```javascript
 const sender = new Sender()
-
-// 获取要发送到对端的字节
-const outgoingBytes = sender.drainOutgoing()
-
-// 写入字节后推进发送状态
-sender.advanceOutgoing()
-
-// 向 Sender 提供从远端接收的字节
-sender.feedIncoming(bytes)
-
-// 发起发送文件请求
-const fileRequest = sender.pollFile()
-if (fileRequest) {
-  sender.feedFile(fileData)
+sender.startFile(name, fileData.length, mtimeMs)
+// 每次处理输入后，将 drainOutgoing() 返回的字节写入传输通道。
+const request = sender.pollFile()
+if (request) {
+  sender.feedFile(fileData.subarray(request.offset, request.offset + request.len))
 }
-
-// 检查事件
-const event = sender.pollEvent()
+const outgoing = sender.drainOutgoing()
 ```
 
 #### `Receiver`
 
-用于通过 ZMODEM 协议接收文件。
+用 `feedIncoming(bytes)` 输入数据，并使用返回值确定下次输入的起点。每次调用后处理事件、取出已校验的文件数据并发送回复，再处理剩余输入。
 
 ```javascript
-const receiver = new Receiver()
-
-// 获取要发送到对端的字节
-const outgoingBytes = receiver.drainOutgoing()
-
-// 写入字节后推进接收状态
-receiver.advanceOutgoing()
-
-// 向 Receiver 提供从远端接收的字节
-receiver.feedIncoming(bytes)
-
-// 获取接收到的文件字节
 const fileBytes = receiver.drainFile()
-if (fileBytes) {
-  // 写入存储
-  receiver.advanceFile()
-}
-
-// 检查事件
-const event = receiver.pollEvent()
+if (fileBytes.length) writeToStorage(fileBytes)
+const reply = receiver.drainOutgoing()
+if (reply.length) writeToTransport(reply)
 ```
 
-### 事件
+两个 drain 方法都会推进缓冲区。发送端在 `SenderEvent.FileComplete` 或 `SenderEvent.FileSkipped` 后调用 `startFile()` 或 `finishSession()`。双方在 `SessionComplete` 时仍需发送最后一次 `drainOutgoing()` 返回的字节。
 
-`Sender` 与 `Receiver` 通过 `pollEvent()` 发出事件：
-
-```typescript
-enum SenderEvent {
-  Ready = 'ready',
-  FileRequest = 'fileRequest',
-  Sent = 'sent',
-  Error = 'error',
-  Complete = 'complete'
-}
-
-enum ReceiverEvent {
-  Ready = 'ready',
-  FileStart = 'fileStart',
-  FileData = 'fileData',
-  FileEnd = 'fileEnd',
-  Error = 'error',
-  Complete = 'complete'
-}
-```
+| 状态机 | `pollEvent()` 的事件 |
+| --- | --- |
+| Sender | `FileComplete`, `FileSkipped`, `SessionComplete` |
+| Receiver | `FileStart`, `FileComplete`, `SessionComplete` |
 
 ### 错误处理
 
@@ -249,8 +205,7 @@ npm run build
 
 # 构建指定格式
 npm run build:esm    # 仅 ESM
-npm run build:cjs    # 仅 CommonJS
-npm run build:types  # 仅声明文件
+npm run build:cjs-full    # 仅 CommonJS
 ```
 
 ### 构建输出结构
@@ -261,32 +216,26 @@ dist/
     index.js
     index.d.ts
     ...
-  cjs/           # CommonJS 模块
-    index.cjs
-    index.d.ts
-    ...
   cjs-full/      # 打包后的 CommonJS
     index.cjs
-    index.d.ts
   browser/       # 浏览器包
     zmodem2.js
     zmodem2.min.js
-    index.d.ts
 ```
 
 ## 测试
 
+发布包的 ESM 和 CommonJS 入口支持 Node.js 16。CI 使用 Node.js 24 构建，再将打包产物安装到独立目录中，在 16.0.0 和 16.20.2 上执行原生传输测试。本地复测时，先构建项目，确保 PATH 中有 `lrzsz` 提供的命令，然后用目标 Node 版本运行 `node test/integration/runtime.mjs`。
+
 ```bash
-# 运行单元测试
 npm test
-
-# 运行集成测试
-npm run test:upload
-npm run test:download
-
-# 监听模式
-npm run test:watch
+npm run build
+npm run test:integration  # 需要本地安装 lrzsz，提供 rz 和 sz
+npm run test:ssh          # 使用 .env 指定的 SSH 测试账户
+npm run bench
 ```
+
+本地集成测试通过原生进程逐字节验证双向传输，并检查丢弃未转义 NUL 字节时的控制字符转义协商，以及数据帧损坏后的重传。SSH 套件需要远端支持 SFTP、PTY、`rz` 和 `sz`，会创建临时目录并在结束后清理。基准测试报告 10 MiB 文件在内存中完成传输的中位耗时。
 
 ## 许可证
 
@@ -324,14 +273,13 @@ MIT 许可证 - 详细信息见 [LICENSE](LICENSE)。
    这将同时启动演示服务器和客户端的开发服务器。
 
 4. **访问演示**：
-   打开浏览器并导航到 `http://localhost:5173` 以访问演示客户端。
+   打开浏览器并导航到 `http://localhost:3001` 以访问演示客户端。
 
 ### 演示功能
 
 - **终端仿真**：通过 SSH 连接进行完整的终端仿真
 - **ZMODEM 文件传输**：支持使用 ZMODEM 协议发送和接收文件
 - **WebSocket 通信**：客户端和服务器之间的实时通信
-- **WASM 支持**：使用 WebAssembly 进行高性能 CRC 计算
 
 ### 演示服务器代码
 

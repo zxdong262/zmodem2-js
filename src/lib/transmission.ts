@@ -6,9 +6,9 @@
 
 import { ZDLE, ZPAD, SUBPACKET_MAX_SIZE, SUBPACKET_PER_ACK, WIRE_BUF_SIZE } from './constants.js'
 import { MalformedPacketError, MalformedFileNameError, MalformedFileSizeError, MalformedHeaderError, OutOfMemoryError, UnexpectedCrc16Error, UnexpectedCrc32Error, UnexpectedEofError, UnsupportedError } from './error.js'
-import { Encoding, Frame, Header, ZACK_HEADER, ZDATA_HEADER, ZEOF_HEADER, ZFIN_HEADER, ZNAK_HEADER, ZRPOS_HEADER, ZRQINIT_HEADER, decodeHeader, createZrinit, writeSliceEscaped, Zrinit } from './header.js'
+import { Encoding, Frame, Header, ZACK_HEADER, ZFIN_HEADER, ZNAK_HEADER, ZRPOS_HEADER, ZRQINIT_HEADER, decodeHeader, createZrinit, Zrinit } from './header.js'
 import { Crc16, Crc32 } from './crc.js'
-import { UNZDLE_TABLE } from './zdle.js'
+import { ZDLE_TABLE, ZDLE_CONTROL_TABLE, UNZDLE_TABLE } from './zdle.js'
 
 /**
  * The ZMODEM protocol subpacket type.
@@ -59,6 +59,8 @@ export interface FileRequest {
  * Events emitted by the Sender.
  */
 export enum SenderEvent {
+  /** Receiver declined the offered file */
+  FileSkipped = 'FileSkipped',
   /** File transfer complete */
   FileComplete = 'FileComplete',
   /** Session complete */
@@ -86,6 +88,9 @@ enum SubpacketState {
   Writing,
   Crc
 }
+
+// A hex header can be followed by CR, LF (sometimes parity-marked), and XON.
+const HEX_TRAILER = [0x0D, 0x0A, 0x11]
 
 /**
  * Internal state for ZPAD detection.
@@ -124,6 +129,7 @@ enum SendState {
  */
 enum RecvState {
   SessionBegin,
+  ReadingSenderInit,
   BetweenFiles,
   FileBegin,
   FileReadingMetadata,
@@ -136,49 +142,52 @@ enum RecvState {
  * A simple buffer class for managing byte arrays.
  */
 class Buffer {
-  private data: number[]
-  private writeOffset: number = 0
+  private readonly data: Uint8Array
+  length: number = 0
 
-  constructor (private readonly capacity: number) {
-    this.data = []
-  }
-
-  get length (): number {
-    return this.data.length
+  constructor (capacity: number) {
+    this.data = new Uint8Array(capacity)
   }
 
   clear (): void {
-    this.data = []
-    this.writeOffset = 0
+    this.length = 0
   }
 
   push (byte: number): void {
-    if (this.data.length >= this.capacity) {
-      throw new OutOfMemoryError()
-    }
-    this.data.push(byte & 0xFF)
+    if (this.length >= this.data.length) throw new OutOfMemoryError()
+    this.data[this.length++] = byte
   }
 
   extend (bytes: Uint8Array | number[]): void {
-    for (const byte of bytes) {
-      this.push(byte)
+    if (this.length + bytes.length > this.data.length) throw new OutOfMemoryError()
+    this.data.set(bytes, this.length)
+    this.length += bytes.length
+  }
+
+  pushEscaped (byte: number, table: Uint8Array): void {
+    const escaped = table[byte]
+    if (escaped !== byte) this.push(ZDLE)
+    this.push(escaped)
+  }
+
+  extendEscaped (bytes: Uint8Array, table: Uint8Array): void {
+    if (this.length + 2 * bytes.length > this.data.length) throw new OutOfMemoryError()
+    let pos = this.length
+    for (let i = 0; i < bytes.length; i++) {
+      const byte = bytes[i]
+      const escaped = table[byte]
+      if (escaped !== byte) this.data[pos++] = ZDLE
+      this.data[pos++] = escaped
     }
+    this.length = pos
   }
 
-  slice (start?: number, end?: number): Uint8Array {
-    return new Uint8Array(this.data.slice(start, end))
+  view (): Uint8Array {
+    return this.data.subarray(0, this.length)
   }
 
-  get (index: number): number {
-    return this.data[index]
-  }
-
-  setWriteOffset (offset: number): void {
-    this.writeOffset = offset
-  }
-
-  get writeOffsetValue (): number {
-    return this.writeOffset
+  slice (start: number = 0): Uint8Array {
+    return this.data.slice(start, this.length)
   }
 }
 
@@ -187,16 +196,16 @@ class Buffer {
  */
 export class Sender {
   private state: SendState = SendState.WaitReceiverInit
-  private fileName: string = ''
+  private metadata = new Uint8Array(0)
   private fileSize: number = 0
-  private fileMtime: number = 0
-  private hasFile: boolean = false
+  private ackOffset: number = 0
   private pendingRequest: FileRequest | null = null
   private frameRemaining: number = 0
   private frameNeedsHeader: boolean = false
   private maxSubpacketSize: number = SUBPACKET_MAX_SIZE
   private maxSubpacketsPerAck: number = SUBPACKET_PER_ACK
-  private readonly buf: Buffer = new Buffer(SUBPACKET_MAX_SIZE)
+  private escapeControls = false
+  private encoding: Encoding = Encoding.ZBIN32
   private readonly outgoing: Buffer = new Buffer(WIRE_BUF_SIZE)
   private outgoingOffset: number = 0
   private readonly headerReader: HeaderReader = new HeaderReader()
@@ -222,23 +231,24 @@ export class Sender {
    * @param mtime - The file modification time in milliseconds (optional)
    */
   startFile (fileName: string, fileSize: number, mtime?: number): void {
-    if (this.state === SendState.Done || this.state === SendState.WaitFinish ||
-        (this.state !== SendState.WaitReceiverInit && this.state !== SendState.ReadyForFile)) {
+    if ((this.state !== SendState.WaitReceiverInit && this.state !== SendState.ReadyForFile) ||
+        (this.state === SendState.ReadyForFile && this.hasOutgoing())) {
       throw new UnsupportedError()
     }
 
-    this.fileName = fileName
+    if (fileName.length === 0 || fileName.includes('\0')) throw new MalformedFileNameError()
+    if (!Number.isInteger(fileSize) || fileSize < 0 || fileSize > 0xFFFFFFFF) throw new MalformedFileSizeError()
+
+    const timestamp = mtime !== undefined && mtime > 0 ? ` ${Math.floor(mtime / 1000).toString(8)}` : ''
+    const metadata = new TextEncoder().encode(`${fileName}\0${fileSize}${timestamp}\0`)
+    if (metadata.length > SUBPACKET_MAX_SIZE) throw new OutOfMemoryError()
+    this.metadata = metadata
     this.fileSize = fileSize
-    this.fileMtime = mtime || 0
-    this.hasFile = true
     this.pendingRequest = null
     this.frameRemaining = 0
     this.frameNeedsHeader = false
 
     if (this.state === SendState.ReadyForFile) {
-      if (this.hasOutgoing()) {
-        throw new UnsupportedError()
-      }
       this.queueZfile()
       this.state = SendState.WaitFilePos
     }
@@ -310,6 +320,7 @@ export class Sender {
 
     if (isLastInFrame) {
       this.pendingRequest = null
+      this.ackOffset = nextOffset
       this.state = SendState.WaitFileAck
       this.frameRemaining = 0
     } else {
@@ -333,6 +344,8 @@ export class Sender {
       const before = consumed
       const header = this.headerReader.read(input, consumed)
       if (header === null) {
+        // The reader retained the partial header and scanned the entire input.
+        consumed = input.length
         break
       }
       consumed = header.consumed
@@ -395,90 +408,41 @@ export class Sender {
   }
 
   private queueZfile (): void {
-    const result: number[] = []
-
-    // Write ZFILE header
-    const header = new Header(Encoding.ZBIN32, Frame.ZFILE).encode()
-    result.push(...header)
-
-    // Build file info - use UTF-8 encoding for filename to support non-ASCII characters
-    const fileInfo: number[] = []
-    const nameBytes = new TextEncoder().encode(this.fileName)
-    for (let i = 0; i < nameBytes.length; i++) {
-      fileInfo.push(nameBytes[i])
-    }
-    fileInfo.push(0) // null terminator
-    const sizeStr = this.fileSize.toString()
-    for (let i = 0; i < sizeStr.length; i++) {
-      fileInfo.push(sizeStr.charCodeAt(i))
-    }
-    // Include modification time as octal Unix timestamp (space-separated per ZMODEM spec)
-    if (this.fileMtime > 0) {
-      fileInfo.push(0x20) // space
-      const mtimeStr = Math.floor(this.fileMtime / 1000).toString(8)
-      for (let i = 0; i < mtimeStr.length; i++) {
-        fileInfo.push(mtimeStr.charCodeAt(i))
-      }
-    }
-    fileInfo.push(0) // null terminator
-
-    // Write subpacket with ZCRCW
-    const escaped = writeSliceEscaped(new Uint8Array(fileInfo))
-    result.push(...escaped)
-    result.push(ZDLE)
-    result.push(SubpacketType.ZCRCW)
-
-    // CRC32
-    const crc = new Crc32()
-    crc.update(new Uint8Array(fileInfo))
-    crc.updateByte(SubpacketType.ZCRCW)
-    const crcValue = crc.finalize()
-    const crcBytes = new Uint8Array([
-      crcValue & 0xFF,
-      (crcValue >> 8) & 0xFF,
-      (crcValue >> 16) & 0xFF,
-      (crcValue >> 24) & 0xFF
-    ])
-    result.push(...writeSliceEscaped(crcBytes))
-
     this.outgoing.clear()
-    this.outgoing.extend(result)
     this.outgoingOffset = 0
+    this.outgoing.extend(new Header(this.encoding, Frame.ZFILE).encode(this.escapeControls))
+    this.writeSubpacket(this.metadata, SubpacketType.ZCRCW)
   }
 
   private queueZdata (offset: number, data: Uint8Array, kind: SubpacketType, includeHeader: boolean): void {
-    const result: number[] = []
-
+    this.outgoing.clear()
+    this.outgoingOffset = 0
     if (includeHeader) {
-      const header = ZDATA_HEADER.withCount(offset).encode()
-      result.push(...header)
+      this.outgoing.extend(new Header(this.encoding, Frame.ZDATA).withCount(offset).encode(this.escapeControls))
     }
+    this.writeSubpacket(data, kind)
+  }
 
-    // Write escaped data
-    result.push(...writeSliceEscaped(data))
-    result.push(ZDLE)
-    result.push(kind)
-
-    // CRC32
-    const crc = new Crc32()
+  private writeSubpacket (data: Uint8Array, kind: SubpacketType): void {
+    const useCrc32 = this.encoding === Encoding.ZBIN32
+    const crc = useCrc32 ? new Crc32() : new Crc16()
     crc.update(data)
     crc.updateByte(kind)
-    const crcValue = crc.finalize()
-    const crcBytes = new Uint8Array([
-      crcValue & 0xFF,
-      (crcValue >> 8) & 0xFF,
-      (crcValue >> 16) & 0xFF,
-      (crcValue >> 24) & 0xFF
-    ])
-    result.push(...writeSliceEscaped(crcBytes))
-
-    this.outgoing.clear()
-    this.outgoing.extend(result)
-    this.outgoingOffset = 0
+    const table = this.escapeControls ? ZDLE_CONTROL_TABLE : ZDLE_TABLE
+    this.outgoing.extendEscaped(data, table)
+    this.outgoing.push(ZDLE)
+    this.outgoing.push(kind)
+    const value = crc.finalize()
+    if (useCrc32) {
+      for (let shift = 0; shift < 32; shift += 8) this.outgoing.pushEscaped((value >>> shift) & 0xFF, table)
+    } else {
+      this.outgoing.pushEscaped(value >>> 8, table)
+      this.outgoing.pushEscaped(value & 0xFF, table)
+    }
   }
 
   private queueZeof (offset: number): void {
-    const header = ZEOF_HEADER.withCount(offset).encode()
+    const header = new Header(this.encoding, Frame.ZEOF).withCount(offset).encode(this.escapeControls)
     this.outgoing.clear()
     this.outgoing.extend(header)
     this.outgoingOffset = 0
@@ -509,9 +473,14 @@ export class Sender {
       case Frame.ZRINIT:
         this.onZrinit(header)
         break
+      case Frame.ZSKIP:
+        if (this.state === SendState.WaitFilePos) this.endFile(SenderEvent.FileSkipped)
+        break
       case Frame.ZRPOS:
-      case Frame.ZACK:
         this.onZrpos(header.count)
+        break
+      case Frame.ZACK:
+        if (this.state === SendState.WaitFileAck && header.count === this.ackOffset) this.onZrpos(header.count)
         break
       case Frame.ZFIN:
         this.onZfin()
@@ -527,7 +496,7 @@ export class Sender {
     this.updateReceiverCaps(header)
     switch (this.state) {
       case SendState.WaitReceiverInit:
-        if (this.hasFile) {
+        if (this.metadata.length > 0) {
           this.queueZfile()
           this.state = SendState.WaitFilePos
         } else {
@@ -539,20 +508,22 @@ export class Sender {
         }
         break
       case SendState.WaitFileDone:
-        this.pendingEvent = SenderEvent.FileComplete
-        this.hasFile = false
-        if (this.finishRequested) {
-          this.queueZfin()
-          this.state = SendState.WaitFinish
-        } else {
-          this.state = SendState.ReadyForFile
-        }
+        this.endFile(SenderEvent.FileComplete)
         break
       case SendState.WaitFinish:
-        this.queueOo()
-        this.state = SendState.Done
-        this.pendingEvent = SenderEvent.SessionComplete
+        this.queueZfin()
         break
+    }
+  }
+
+  private endFile (event: SenderEvent): void {
+    this.pendingEvent = event
+    this.metadata = new Uint8Array(0)
+    if (this.finishRequested) {
+      this.queueZfin()
+      this.state = SendState.WaitFinish
+    } else {
+      this.state = SendState.ReadyForFile
     }
   }
 
@@ -561,6 +532,8 @@ export class Sender {
     // Caps is in flags[3], not (flags[2] | flags[3] << 8)
     // This matches the Rust implementation
     const caps = flags[3]
+    this.escapeControls = (caps & Zrinit.ESCCTL) !== 0
+    this.encoding = (caps & Zrinit.CANFC32) !== 0 ? Encoding.ZBIN32 : Encoding.ZBIN
     const canOvio = (caps & Zrinit.CANOVIO) !== 0
 
     // A zero receive buffer permits streaming. Otherwise the whole frame
@@ -579,7 +552,12 @@ export class Sender {
       case SendState.WaitFilePos:
       case SendState.WaitFileAck:
       case SendState.NeedFileData:
-        if (offset >= this.fileSize) {
+      case SendState.WaitFileDone:
+        if (offset > this.fileSize) {
+          this.queueNak()
+          return
+        }
+        if (offset === this.fileSize) {
           this.queueZeof(offset)
           this.state = SendState.WaitFileDone
           this.pendingRequest = null
@@ -611,11 +589,13 @@ export class Sender {
 export class Receiver {
   private state: RecvState = RecvState.SessionBegin
   private count: number = 0
+  private repeatedOffer = false
   private fileName: string = ''
   private fileSize: number = 0
   private fileMtime: number = 0
   private readonly buf: Buffer = new Buffer(SUBPACKET_MAX_SIZE)
   private bufWriteOffset: number = 0
+  private hexTrailerOffset = HEX_TRAILER.length
   private dataEncoding: Encoding = Encoding.ZBIN
   private readonly headerReader: HeaderReader = new HeaderReader()
   private subpacketState: SubpacketState = SubpacketState.Idle
@@ -623,9 +603,9 @@ export class Receiver {
   private subpacketEscapePending: boolean = false
   private crcEscapePending: boolean = false // Separate escape state for CRC reading (like Rust's RxCrc)
   private crcBytesRead: number = 0 // Number of CRC bytes read so far (persists across calls)
-  private crcBuf: number[] = [] // Partial CRC bytes (persists across calls)
-  private crc16: Crc16 = new Crc16()
-  private crc32: Crc32 = new Crc32()
+  private readonly crcBuf = new Uint8Array(4)
+  private readonly crc16: Crc16 = new Crc16()
+  private readonly crc32: Crc32 = new Crc32()
   private readonly outgoing: Buffer = new Buffer(WIRE_BUF_SIZE)
   private outgoingOffset: number = 0
   private pendingEvents: Array<ReceiverEvent | null> = [null, null, null, null]
@@ -654,7 +634,7 @@ export class Receiver {
 
       const before = consumed
 
-      if (this.state === RecvState.FileReadingSubpacket || this.state === RecvState.FileReadingMetadata) {
+      if (this.state === RecvState.FileReadingSubpacket || this.state === RecvState.FileReadingMetadata || this.state === RecvState.ReadingSenderInit) {
         const result = this.processSubpacket(input, consumed)
         if (result.done) {
           consumed = result.consumed
@@ -673,6 +653,8 @@ export class Receiver {
 
       const header = this.headerReader.read(input, consumed)
       if (header === null) {
+        // The reader retained the partial header and scanned the entire input.
+        consumed = input.length
         break
       }
       consumed = header.consumed
@@ -832,8 +814,8 @@ export class Receiver {
     this.outgoingOffset = 0
   }
 
-  private queueZack (): void {
-    const header = ZACK_HEADER.withCount(this.count).encode()
+  private queueZack (offset: number = this.count): void {
+    const header = ZACK_HEADER.withCount(offset).encode()
     this.outgoing.clear()
     this.outgoing.extend(header)
     this.outgoingOffset = 0
@@ -846,13 +828,6 @@ export class Receiver {
     this.outgoingOffset = 0
   }
 
-  private queueNak (): void {
-    const header = ZNAK_HEADER.encode()
-    this.outgoing.clear()
-    this.outgoing.extend(header)
-    this.outgoingOffset = 0
-  }
-
   private handleHeader (header: Header): void {
     switch (header.frame) {
       case Frame.ZRQINIT:
@@ -860,15 +835,15 @@ export class Receiver {
           this.queueZrinit()
         }
         break
+      case Frame.ZSINIT:
+        if (this.state === RecvState.SessionBegin || this.state === RecvState.BetweenFiles) {
+          this.beginSubpacket(header, RecvState.ReadingSenderInit)
+        }
+        break
       case Frame.ZFILE:
         if (this.state === RecvState.SessionBegin || this.state === RecvState.BetweenFiles || this.state === RecvState.FileBegin) {
-          this.dataEncoding = header.encoding
-          this.state = RecvState.FileReadingMetadata
-          this.subpacketState = SubpacketState.Reading
-          this.subpacketEscapePending = false
-          this.resetCrc()
-          this.buf.clear()
-          this.bufWriteOffset = 0
+          this.repeatedOffer = this.state === RecvState.FileBegin
+          this.beginSubpacket(header, RecvState.FileReadingMetadata)
         }
         break
       case Frame.ZDATA:
@@ -879,24 +854,22 @@ export class Receiver {
             this.queueZrpos(this.count)
             return
           }
-          this.dataEncoding = header.encoding
-          this.state = RecvState.FileReadingSubpacket
-          this.subpacketState = SubpacketState.Reading
-          this.subpacketEscapePending = false
-          this.resetCrc()
-          this.buf.clear()
-          this.bufWriteOffset = 0
+          this.beginSubpacket(header, RecvState.FileReadingSubpacket)
         }
         break
       case Frame.ZEOF:
-        if ((this.state === RecvState.FileWaitingSubpacket || (this.state === RecvState.FileBegin && this.fileSize === 0)) && header.count === this.count) {
+        if (this.state === RecvState.FileWaitingSubpacket || this.state === RecvState.FileBegin) {
+          if (header.count !== this.count || (this.state === RecvState.FileBegin && this.fileSize > 0)) {
+            this.queueZrpos(this.count)
+            break
+          }
           this.queueZrinit()
           this.state = RecvState.BetweenFiles
           this.pushEvent(ReceiverEvent.FileComplete)
         }
         break
       case Frame.ZFIN:
-        if (this.state === RecvState.BetweenFiles || this.state === RecvState.FileWaitingSubpacket || this.state === RecvState.FileBegin) {
+        if (this.state === RecvState.SessionBegin || this.state === RecvState.BetweenFiles || this.state === RecvState.FileWaitingSubpacket || this.state === RecvState.FileBegin) {
           this.queueZfin()
           this.state = RecvState.SessionEnd
           this.pushEvent(ReceiverEvent.SessionComplete)
@@ -905,24 +878,31 @@ export class Receiver {
     }
   }
 
-  private resetCrc (): void {
-    this.crc16 = new Crc16()
-    this.crc32 = new Crc32()
-    this.crcEscapePending = false // Reset CRC escape state (like Rust's RxCrc.reset())
-    this.crcBytesRead = 0 // Reset CRC bytes read counter
-    this.crcBuf = [] // Clear CRC buffer
+  private beginSubpacket (header: Header, state: RecvState): void {
+    this.hexTrailerOffset = header.encoding === Encoding.ZHEX ? 0 : HEX_TRAILER.length
+    this.dataEncoding = header.encoding
+    this.state = state
+    this.subpacketState = SubpacketState.Reading
+    this.subpacketEscapePending = false
+    this.resetCrc()
+    this.buf.clear()
+    this.bufWriteOffset = 0
   }
 
-  private updateCrc (byte: number): void {
-    if (this.dataEncoding === Encoding.ZBIN32) {
-      this.crc32.updateByte(byte)
-    } else {
-      this.crc16.updateByte(byte)
-    }
+  private resetCrc (): void {
+    this.crc16.reset()
+    this.crc32.reset()
+    this.crcEscapePending = false // Reset CRC escape state (like Rust's RxCrc.reset())
+    this.crcBytesRead = 0 // Reset CRC bytes read counter
   }
 
   private processSubpacket (input: Uint8Array, startOffset: number): { consumed: number, done: boolean } {
     let consumed = startOffset
+    while (this.hexTrailerOffset < HEX_TRAILER.length && consumed < input.length) {
+      const expected = HEX_TRAILER[this.hexTrailerOffset++]
+      const byte = input[consumed]
+      if (byte === expected || (expected === 0x0A && byte === 0x8A)) consumed++
+    }
 
     while (consumed < input.length) {
       const byte = input[consumed]
@@ -931,24 +911,21 @@ export class Receiver {
         case SubpacketState.Reading:
           if (this.subpacketEscapePending) {
             this.subpacketEscapePending = false
-            try {
-              const packetType = subpacketTypeFromByte(byte)
-              this.updateCrc(packetType)
-              this.subpacketType = packetType
+            if (byte >= SubpacketType.ZCRCE && byte <= SubpacketType.ZCRCW) {
+              this.subpacketType = byte
               this.subpacketState = SubpacketState.Crc
-            } catch {
+            } else {
               const unescaped = UNZDLE_TABLE[byte]
               this.buf.push(unescaped)
-              this.updateCrc(unescaped)
             }
             consumed++
           } else if (byte === ZDLE) {
             this.subpacketEscapePending = true
             consumed++
           } else {
-            this.buf.push(byte)
-            this.updateCrc(byte)
-            consumed++
+            do {
+              this.buf.push(input[consumed++])
+            } while (consumed < input.length && input[consumed] !== ZDLE)
           }
           break
 
@@ -960,15 +937,13 @@ export class Receiver {
             if (this.crcEscapePending) {
               this.crcEscapePending = false
               const unescaped = UNZDLE_TABLE[currentByte]
-              this.crcBuf.push(unescaped)
-              this.crcBytesRead++
+              this.crcBuf[this.crcBytesRead++] = unescaped
               consumed++
             } else if (currentByte === ZDLE) {
               this.crcEscapePending = true
               consumed++
             } else {
-              this.crcBuf.push(currentByte)
-              this.crcBytesRead++
+              this.crcBuf[this.crcBytesRead++] = currentByte
               consumed++
             }
           }
@@ -977,7 +952,10 @@ export class Receiver {
             return { consumed, done: false }
           }
 
-          // Verify CRC - use the accumulated crcBuf
+          const crc = this.dataEncoding === Encoding.ZBIN32 ? this.crc32 : this.crc16
+          crc.update(this.buf.view())
+          crc.updateByte(this.subpacketType)
+
           if (this.dataEncoding === Encoding.ZBIN32) {
             const expected = this.crc32.finalize() >>> 0 // Ensure unsigned
             // Little-endian interpretation (as per ZMODEM spec)
@@ -994,7 +972,12 @@ export class Receiver {
             }
           }
 
-          if (this.state === RecvState.FileReadingMetadata) {
+          if (this.state === RecvState.ReadingSenderInit) {
+            if (this.subpacketType !== SubpacketType.ZCRCW) throw new MalformedPacketError(this.subpacketType)
+            this.queueZack(1)
+            this.state = RecvState.BetweenFiles
+            this.subpacketState = SubpacketState.Idle
+          } else if (this.state === RecvState.FileReadingMetadata) {
             this.parseZfileBuf()
             this.buf.clear()
             this.bufWriteOffset = 0
@@ -1003,7 +986,7 @@ export class Receiver {
             this.queueZrpos(0)
             this.state = RecvState.FileBegin
             this.subpacketState = SubpacketState.Idle
-            this.pushEvent(ReceiverEvent.FileStart)
+            if (!this.repeatedOffer) this.pushEvent(ReceiverEvent.FileStart)
           } else {
             this.subpacketState = SubpacketState.Writing
             this.bufWriteOffset = 0
@@ -1026,57 +1009,23 @@ export class Receiver {
   }
 
   private parseZfileBuf (): void {
-    const payload = this.buf.slice()
-    const fields: number[][] = []
-    let current: number[] = []
+    const [name, attributes] = new TextDecoder().decode(this.buf.view()).split('\0', 2)
+    if (name.length === 0) throw new MalformedFileNameError()
 
-    for (const byte of payload) {
-      if (byte === 0) {
-        fields.push(current)
-        current = []
-      } else {
-        current.push(byte)
-      }
-    }
-    if (current.length > 0) {
-      fields.push(current)
+    const [size, mtime] = (attributes ?? '').trim().split(/\s+/, 2)
+    const fileSize = Number(size)
+    if ((size !== '' && !/^\d+$/.test(size)) || fileSize > 0xFFFFFFFF) {
+      throw new MalformedFileSizeError()
     }
 
-    if (fields.length === 0 || fields[0].length === 0) {
-      throw new MalformedFileNameError()
+    const seconds = /^[0-7]+$/.test(mtime ?? '') ? parseInt(mtime, 8) : 0
+    const fileMtime = Number.isSafeInteger(seconds * 1000) ? seconds * 1000 : 0
+    if (this.repeatedOffer && (name !== this.fileName || fileSize !== this.fileSize || fileMtime !== this.fileMtime)) {
+      throw new MalformedPacketError(Frame.ZFILE)
     }
-
-    this.fileName = new TextDecoder('utf-8').decode(new Uint8Array(fields[0]))
-
-    if (fields.length > 1) {
-      const sizeField = fields[1]
-      const spaceIndex = sizeField.findIndex(b => b === 0x20)
-      const sizeBytes = spaceIndex >= 0 ? sizeField.slice(0, spaceIndex) : sizeField
-      const sizeStr = String.fromCharCode(...sizeBytes)
-      this.fileSize = parseInt(sizeStr, 10)
-      if (isNaN(this.fileSize)) {
-        throw new MalformedFileSizeError()
-      }
-      // Parse modification time (octal Unix timestamp) if present
-      if (spaceIndex >= 0) {
-        const restBytes = sizeField.slice(spaceIndex + 1)
-        const nextSpaceIndex = restBytes.findIndex(b => b === 0x20)
-        const mtimeBytes = nextSpaceIndex >= 0 ? restBytes.slice(0, nextSpaceIndex) : restBytes
-        if (mtimeBytes.length > 0) {
-          const mtimeStr = String.fromCharCode(...mtimeBytes)
-          const mtimeSec = parseInt(mtimeStr, 8)
-          this.fileMtime = isNaN(mtimeSec) ? 0 : mtimeSec * 1000
-        } else {
-          this.fileMtime = 0
-        }
-      } else {
-        this.fileMtime = 0
-      }
-    } else {
-      this.fileSize = 0
-      this.fileMtime = 0
-    }
-
+    this.fileName = name
+    this.fileSize = fileSize
+    this.fileMtime = fileMtime
     this.count = 0
   }
 
@@ -1147,26 +1096,11 @@ class HeaderReader {
           const byte = input[consumed]
           consumed++
 
-          try {
-            this.encoding = Encoding.ZBIN
-            switch (byte) {
-              case 0x41:
-                this.encoding = Encoding.ZBIN
-                break
-              case 0x42:
-                this.encoding = Encoding.ZHEX
-                break
-              case 0x43:
-                this.encoding = Encoding.ZBIN32
-                break
-              default:
-                this.reset()
-                throw new MalformedPacketError(byte)
-            }
-          } catch {
+          if (byte !== Encoding.ZBIN && byte !== Encoding.ZBIN32 && byte !== Encoding.ZHEX) {
             this.reset()
             throw new MalformedPacketError(byte)
           }
+          this.encoding = byte
 
           this.expectedLen = Header.readSize(this.encoding)
           this.escapePending = false
@@ -1196,9 +1130,10 @@ class HeaderReader {
               throw new MalformedHeaderError()
             }
 
-            const header = decodeHeader(this.encoding, new Uint8Array(this.buf))
+            const encoding = this.encoding
+            const payload = new Uint8Array(this.buf)
             this.reset()
-            return { header, consumed }
+            return { header: decodeHeader(encoding, payload), consumed }
           }
           break
       }
