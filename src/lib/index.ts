@@ -9,13 +9,11 @@
  * The usage can be described at a high level with the following flow:
  *
  * 1. Create `Sender` or `Receiver`.
- * 2. Drain `drainOutgoing()` returned bytes into the wire and call
- *    `advanceOutgoing()` after writing. Then, feed incoming bytes with
- *    `feedIncoming()`.
- * 3. In the sender, complete `pollFile()` with `feedFile()` if required
- *    and handle events via `pollEvent()`.
- * 4. In the receiver, write `drainFile()` returned bytes into storage, and
- *    call `advanceFile()` after writing. Handle events via `pollEvent()`.
+ * 2. Write drainOutgoing() bytes to the transport. Feed incoming chunks with
+ *    feedIncoming() and retain any unconsumed suffix.
+ * 3. On the sender, supply each pollFile() request with feedFile().
+ * 4. On the receiver, store drainFile() bytes and flush any resulting ACK.
+ *    Both drain operations advance their buffers. Poll events on both ends.
  *
  * @module zmodem2-js
  */

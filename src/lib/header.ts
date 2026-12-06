@@ -7,7 +7,7 @@
 import { ZDLE, ZPAD, XON, HEADER_PAYLOAD_SIZE } from './constants.js'
 import { MalformedEncodingError, MalformedFrameError, MalformedHeaderError, UnexpectedCrc16Error, UnexpectedCrc32Error } from './error.js'
 import { crc16Xmodem, crc32IsoHdlc } from './crc.js'
-import { ZDLE_TABLE } from './zdle.js'
+import { ZDLE_TABLE, ZDLE_CONTROL_TABLE } from './zdle.js'
 
 /**
  * The ZMODEM protocol frame encoding type.
@@ -136,6 +136,7 @@ export class Header {
    * @param flags - The 4-byte flags array
    */
   constructor (encoding: Encoding, frame: Frame, flags: Uint8Array = new Uint8Array(4)) {
+    if (flags.length !== 4) throw new MalformedHeaderError()
     this._encoding = encoding
     this._frame = frame
     this._flags = new Uint8Array(flags)
@@ -198,9 +199,10 @@ export class Header {
 
   /**
    * Encodes and writes the header to a byte array.
+   * @param escapeControls - Quote control bytes in binary headers for ESCCTL peers.
    * @returns The encoded header bytes
    */
-  encode (): Uint8Array {
+  encode (escapeControls: boolean = false): Uint8Array {
     const result: number[] = []
 
     // Write header start
@@ -247,8 +249,9 @@ export class Header {
       }
     } else {
       // Binary encode with escaping
+      const table = escapeControls ? ZDLE_CONTROL_TABLE : ZDLE_TABLE
       for (const byte of payload) {
-        const escaped = ZDLE_TABLE[byte]
+        const escaped = table[byte]
         if (escaped !== byte) {
           result.push(ZDLE)
         }
@@ -314,20 +317,16 @@ export function decodeHeader (encoding: Encoding, data: Uint8Array): Header {
   let payload: Uint8Array
 
   if (encoding === Encoding.ZHEX) {
-    if (data.length % 2 !== 0) {
+    if (data.length !== Header.readSize(encoding)) {
       throw new MalformedHeaderError()
     }
     // Decode hex
     const hexStr = String.fromCharCode(...data)
-    const bytes: number[] = []
-    for (let i = 0; i < hexStr.length; i += 2) {
-      const byte = parseInt(hexStr.substring(i, i + 2), 16)
-      if (isNaN(byte)) {
-        throw new MalformedHeaderError()
-      }
-      bytes.push(byte)
+    if (!/^[0-9a-f]+$/i.test(hexStr)) throw new MalformedHeaderError()
+    payload = new Uint8Array(data.length / 2)
+    for (let i = 0; i < payload.length; i++) {
+      payload[i] = parseInt(hexStr.slice(2 * i, 2 * i + 2), 16)
     }
-    payload = new Uint8Array(bytes)
   } else {
     payload = data
   }
@@ -337,41 +336,15 @@ export function decodeHeader (encoding: Encoding, data: Uint8Array): Header {
     throw new MalformedHeaderError()
   }
 
-  const headerPayload = payload.slice(0, HEADER_PAYLOAD_SIZE)
-  const crcBytes = payload.slice(HEADER_PAYLOAD_SIZE)
-
-  // Verify CRC
+  const headerPayload = payload.subarray(0, HEADER_PAYLOAD_SIZE)
+  const checksum = new DataView(payload.buffer, payload.byteOffset + HEADER_PAYLOAD_SIZE, crcLen)
   if (encoding === Encoding.ZBIN32) {
-    const expected = crc32IsoHdlc(headerPayload)
-    const view = new DataView(new ArrayBuffer(4))
-    view.setUint32(0, expected, true)
-    const expectedBytes = new Uint8Array(view.buffer)
-    if (crcBytes.length < 4 || !arraysEqual(crcBytes.slice(0, 4), expectedBytes)) {
-      throw new UnexpectedCrc32Error()
-    }
-  } else {
-    const expected = crc16Xmodem(headerPayload)
-    const expectedBytes = new Uint8Array([(expected >> 8) & 0xFF, expected & 0xFF])
-    if (crcBytes.length < 2 || !arraysEqual(crcBytes.slice(0, 2), expectedBytes)) {
-      throw new UnexpectedCrc16Error()
-    }
+    if (checksum.getUint32(0, true) !== crc32IsoHdlc(headerPayload)) throw new UnexpectedCrc32Error()
+  } else if (checksum.getUint16(0, false) !== crc16Xmodem(headerPayload)) {
+    throw new UnexpectedCrc16Error()
   }
 
-  const frame = frameFromByte(headerPayload[0])
-  const flags = headerPayload.slice(1, 5)
-
-  return new Header(encoding, frame, flags)
-}
-
-/**
- * Compares two Uint8Arrays for equality.
- */
-function arraysEqual (a: Uint8Array, b: Uint8Array): boolean {
-  if (a.length !== b.length) return false
-  for (let i = 0; i < a.length; i++) {
-    if (a[i] !== b[i]) return false
-  }
-  return true
+  return new Header(encoding, frameFromByte(headerPayload[0]), headerPayload.subarray(1))
 }
 
 /**

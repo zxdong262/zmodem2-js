@@ -112,3 +112,19 @@ describe('CRC-32-ISO-HDLC', () => {
     expect(result).toBe(0xCBF43926)
   })
 })
+
+it('matches bytewise CRC-32 for unaligned slices, split updates and every tail length', () => {
+  const bytes = Uint8Array.from({ length: 259 }, (_, i) => i * 71)
+  const reference = new Crc32()
+  const block = new Crc32()
+  for (let len = 0; len <= 256; len++) {
+    const slice = bytes.subarray(3, 3 + len)
+    reference.reset()
+    for (const byte of slice) reference.updateByte(byte)
+    block.reset()
+    block.update(slice.subarray(0, 17))
+    block.update(slice.subarray(17))
+    expect(block.finalize()).toBe(reference.finalize())
+    expect(crc32IsoHdlc(slice)).toBe(reference.finalize())
+  }
+})

@@ -1,6 +1,5 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
-import { resolve } from 'path'
 
 export default defineConfig({
   root: 'src/client',
@@ -16,11 +15,6 @@ export default defineConfig({
         target: 'ws://localhost:8081',
         ws: true
       }
-    }
-  },
-  resolve: {
-    alias: {
-      'zmodem2-js': resolve(__dirname, '../src/lib/index.ts')
     }
   },
   build: {

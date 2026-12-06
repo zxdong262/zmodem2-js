@@ -1,328 +1,109 @@
-import { performance } from 'perf_hooks'
-import { readFileSync, writeFileSync } from 'fs'
-import { Sender as SenderJs, Receiver as ReceiverJs, Crc32 as Crc32Js } from '../dist/esm/index.js'
-import { initSync, WasmSender, WasmReceiver } from 'zmodem2-wasm'
+import assert from 'node:assert/strict'
+import { readFileSync, writeFileSync } from 'node:fs'
+import { performance } from 'node:perf_hooks'
+import { Crc32, Receiver, Sender } from 'zmodem2'
+import { initSync, WasmReceiver, WasmSender } from 'zmodem2-wasm'
 
-function runBenchmarks () {
-  console.log('Initializing WASM module...')
-  const wasmBuffer = readFileSync('node_modules/zmodem2-wasm/pkg/zmodem2_wasm_bg.wasm')
-  initSync({ module: wasmBuffer })
-  console.log('WASM module initialized.\n')
+const data = Buffer.alloc(10 * 1024 * 1024)
+for (let i = 0; i < data.length; i++) data[i] = i & 255
+initSync({ module: readFileSync(new URL('../node_modules/zmodem2-wasm/pkg/zmodem2_wasm_bg.wasm', import.meta.url)) })
 
-  const fileSize = 10 * 1024 * 1024 // 10 MB
-  const fileName = 'benchmark-file.dat'
-  const fileData = new Uint8Array(fileSize)
-  for (let i = 0; i < fileSize; i++) {
-    fileData[i] = i % 256
-  }
-
-  console.log('='.repeat(60))
-  console.log('ZMODEM2-JS vs ZMODEM2-WASM Performance Benchmark')
-  console.log('='.repeat(60))
-  console.log(`File size: ${fileSize / 1024 / 1024} MB`)
-  console.log(`File name: ${fileName}`)
-
-  const results = {
-    crc: { js: 0, wasm: 0 },
-    sender: { js: 0, wasm: 0 },
-    receiver: { js: 0, wasm: 0 }
-  }
-
-  // --- CRC Benchmark ---
-  console.log('\n--- CRC-32 Calculation Benchmark ---')
-
-  // JS CRC-32
-  console.log('Running JS CRC-32 benchmark...')
-  let startJs = performance.now()
-  for (let i = 0; i < 10; i++) {
-    const crc = new Crc32Js()
-    crc.update(fileData)
-    crc.finalize()
-  }
-  results.crc.js = performance.now() - startJs
-  console.log(`JS CRC-32 (10 iterations): ${results.crc.js.toFixed(2)} ms`)
-
-  // WASM doesn't expose CRC directly, so we'll measure it through sender operations
-
-  // --- Sender Benchmark ---
-  console.log('\n--- Sender Benchmark (Data Processing) ---')
-
-  // JS Sender
-  console.log('Running JS Sender benchmark...')
+function transfer (wasm) {
+  const sender = wasm ? new WasmSender() : new Sender()
+  const receiver = wasm ? new WasmReceiver() : new Receiver()
+  const fromSender = () => wasm ? sender.drain_outgoing() : sender.drainOutgoing()
+  const fromReceiver = () => wasm ? receiver.drain_outgoing() : receiver.drainOutgoing()
+  let written = 0
+  let read = 0
+  const received = []
+  const sent = []
   try {
-    startJs = performance.now()
-    const senderJs = new SenderJs()
-    senderJs.startFile(fileName, fileSize)
+    // Use the receiver's initial ZRINIT to begin the session.
+    fromSender()
+    if (wasm) sender.start_file('bench.bin', data.length)
+    else sender.startFile('bench.bin', data.length)
 
-    let jsBytesProcessed = 0
-    let jsIterations = 0
-    while (jsBytesProcessed < fileSize) {
-      const fileRequest = senderJs.pollFile()
-      if (fileRequest) {
-        const end = Math.min(fileRequest.offset + fileRequest.len, fileSize)
-        const chunk = fileData.subarray(fileRequest.offset, end)
-        senderJs.feedFile(chunk)
-        jsBytesProcessed = end
-        jsIterations++
+    while (sent.at(-1) !== 'session_complete') {
+      const reply = fromReceiver()
+      if (reply.length) {
+        // Each reply is one complete control header with optional CR/LF/XON.
+        const used = wasm ? sender.feed(reply) : sender.feedIncoming(reply)
+        assert.ok(used > 0 && reply.subarray(used).every(b => [13, 10, 17].includes(b)))
+      }
+      const event = wasm ? sender.poll() : null
+      const request = wasm ? (event?.type === 'need_file_data' && event) : sender.pollFile()
+      if (request) {
+        assert.equal(request.offset, written)
+        const part = data.subarray(written, written + (wasm ? request.length : request.len))
+        if (wasm) sender.feed_file(part)
+        else sender.feedFile(part)
+        written += part.length
       } else {
-        // Sender is waiting for ACK - drain outgoing and break
-        const outgoing = senderJs.drainOutgoing()
-        if (outgoing && outgoing.length > 0) {
-          // Simulate processing outgoing data
+        const type = wasm ? event?.type : sender.pollEvent()
+        if (type === 'FileComplete' || type === 'file_complete') {
+          sent.push('file_complete')
+          if (wasm) sender.finish_session()
+          else sender.finishSession()
         }
+        if (type === 'SessionComplete' || type === 'session_complete') sent.push('session_complete')
+      }
+
+      const wire = fromSender()
+      if (sent.at(-1) === 'session_complete') {
+        assert.deepEqual(Array.from(wire), [79, 79])
         break
       }
-      const outgoing = senderJs.drainOutgoing()
-      if (outgoing && outgoing.length > 0) {
-        // Data is ready to send
-      }
-    }
-    results.sender.js = performance.now() - startJs
-    console.log(`JS Sender processed ${jsBytesProcessed} bytes in ${jsIterations} iterations`)
-    console.log(`JS Sender time: ${results.sender.js.toFixed(2)} ms`)
-    console.log(`JS Sender throughput: ${(jsBytesProcessed / 1024 / 1024 / (results.sender.js / 1000)).toFixed(2)} MB/s`)
-  } catch (e) {
-    console.error('JS Sender benchmark failed:', e)
-    results.sender.js = -1
-  }
-
-  // WASM Sender
-  console.log('\nRunning WASM Sender benchmark...')
-  try {
-    const startWasm = performance.now()
-    const senderWasm = new WasmSender()
-    senderWasm.start_file(fileName, fileSize)
-
-    let wasmBytesProcessed = 0
-    let wasmIterations = 0
-    while (wasmBytesProcessed < fileSize) {
-      const event = senderWasm.poll()
-      if (event && event.type === 'need_file_data') {
-        const offset = event.offset
-        const length = event.length
-        const end = Math.min(offset + length, fileSize)
-        const chunk = fileData.subarray(offset, end)
-        senderWasm.feed_file(chunk)
-        wasmBytesProcessed = end
-        wasmIterations++
-      } else {
-        // Sender is waiting for ACK or other event
-        const outgoing = senderWasm.drain_outgoing()
-        if (outgoing && outgoing.length > 0) {
-          // Data is ready to send
+      assert.ok(wire.length || reply.length, 'transfer made no progress')
+      for (let pos = 0; pos < wire.length;) {
+        const input = wire.subarray(pos)
+        const used = wasm ? receiver.feed(input) : receiver.feedIncoming(input)
+        const type = wasm ? receiver.poll()?.type : receiver.pollEvent()
+        if (type) received.push(type)
+        const part = wasm ? receiver.drain_file() : receiver.drainFile()
+        if (part?.length) {
+          assert.equal(Buffer.compare(part, data.subarray(read, read + part.length)), 0)
+          read += part.length
         }
-        if (!event) break
-      }
-      const outgoing = senderWasm.drain_outgoing()
-      if (outgoing && outgoing.length > 0) {
-        // Data is ready to send
+        if (!used && input.every(b => b === 13 || b === 10 || b === 17)) break
+        assert.ok(used > 0, 'receiver stalled')
+        pos += used
       }
     }
-    results.sender.wasm = performance.now() - startWasm
-    console.log(`WASM Sender processed ${wasmBytesProcessed} bytes in ${wasmIterations} iterations`)
-    console.log(`WASM Sender time: ${results.sender.wasm.toFixed(2)} ms`)
-    console.log(`WASM Sender throughput: ${(wasmBytesProcessed / 1024 / 1024 / (results.sender.wasm / 1000)).toFixed(2)} MB/s`)
-  } catch (e) {
-    console.error('WASM Sender benchmark failed:', e)
-    results.sender.wasm = -1
+    assert.deepEqual(sent, ['file_complete', 'session_complete'])
+    assert.deepEqual(received, wasm ? ['file_start', 'file_complete', 'session_complete'] : ['FileStart', 'FileComplete', 'SessionComplete'])
+    assert.equal(written, data.length)
+    assert.equal(read, data.length)
+  } finally {
+    if (wasm) {
+      sender.free()
+      receiver.free()
+    }
   }
-
-  // --- Receiver Benchmark ---
-  console.log('\n--- Receiver Benchmark (Data Processing) ---')
-
-  // First, generate some ZMODEM data to feed to receivers
-  // We'll use the JS sender to generate protocol data
-  console.log('Generating test protocol data...')
-  const protocolData = []
-  const genSender = new SenderJs()
-  genSender.startFile(fileName, fileSize)
-
-  let genOffset = 0
-  while (genOffset < fileSize) {
-    const req = genSender.pollFile()
-    if (req) {
-      const end = Math.min(req.offset + req.len, fileSize)
-      const chunk = fileData.subarray(req.offset, end)
-      genSender.feedFile(chunk)
-      genOffset = end
-    }
-    const outgoing = genSender.drainOutgoing()
-    if (outgoing && outgoing.length > 0) {
-      protocolData.push(outgoing)
-    }
-    if (!genSender.pollFile()) break
-  }
-
-  console.log(`Generated ${protocolData.length} protocol chunks`)
-
-  // JS Receiver
-  console.log('\nRunning JS Receiver benchmark...')
-  try {
-    startJs = performance.now()
-    const receiverJs = new ReceiverJs()
-
-    let jsBytesReceived = 0
-    for (const chunk of protocolData) {
-      receiverJs.feedIncoming(chunk)
-
-      // Drain outgoing (ACKs, etc.)
-      receiverJs.drainOutgoing()
-
-      // Drain file data
-      const fileChunk = receiverJs.drainFile()
-      if (fileChunk && fileChunk.length > 0) {
-        jsBytesReceived += fileChunk.length
-      }
-
-      // Process events
-      while (receiverJs.pollEvent() !== null) {
-        // Handle events
-      }
-    }
-    results.receiver.js = performance.now() - startJs
-    console.log(`JS Receiver received ${jsBytesReceived} bytes`)
-    console.log(`JS Receiver time: ${results.receiver.js.toFixed(2)} ms`)
-    if (jsBytesReceived > 0) {
-      console.log(`JS Receiver throughput: ${(jsBytesReceived / 1024 / 1024 / (results.receiver.js / 1000)).toFixed(2)} MB/s`)
-    }
-  } catch (e) {
-    console.error('JS Receiver benchmark failed:', e)
-    results.receiver.js = -1
-  }
-
-  // WASM Receiver
-  console.log('\nRunning WASM Receiver benchmark...')
-  try {
-    const startWasm = performance.now()
-    const receiverWasm = new WasmReceiver()
-
-    let wasmBytesReceived = 0
-    for (const chunk of protocolData) {
-      receiverWasm.feed(chunk)
-
-      // Drain outgoing (ACKs, etc.)
-      receiverWasm.drain_outgoing()
-
-      // Drain file data
-      const fileChunk = receiverWasm.drain_file()
-      if (fileChunk && fileChunk.length > 0) {
-        wasmBytesReceived += fileChunk.length
-      }
-
-      // Process events
-      while (receiverWasm.poll() !== null) {
-        // Handle events
-      }
-    }
-    results.receiver.wasm = performance.now() - startWasm
-    console.log(`WASM Receiver received ${wasmBytesReceived} bytes`)
-    console.log(`WASM Receiver time: ${results.receiver.wasm.toFixed(2)} ms`)
-    if (wasmBytesReceived > 0) {
-      console.log(`WASM Receiver throughput: ${(wasmBytesReceived / 1024 / 1024 / (results.receiver.wasm / 1000)).toFixed(2)} MB/s`)
-    }
-  } catch (e) {
-    console.error('WASM Receiver benchmark failed:', e)
-    results.receiver.wasm = -1
-  }
-
-  // --- Generate Report ---
-  const report = generateReport(results, fileSize)
-  console.log('\n' + report)
-
-  writeFileSync('benchmark-report.md', report)
-  console.log('\nBenchmark report saved to benchmark-report.md')
 }
 
-function generateReport (results, fileSize) {
-  const lines = []
-
-  lines.push('# ZMODEM2-JS vs ZMODEM2-WASM Performance Benchmark Report')
-  lines.push('')
-  lines.push(`**Date:** ${new Date().toISOString()}`)
-  lines.push(`**File Size:** ${fileSize / 1024 / 1024} MB`)
-  lines.push('')
-
-  lines.push('## Summary')
-  lines.push('')
-  lines.push('| Test | JS (ms) | WASM (ms) | Winner | Speedup |')
-  lines.push('|------|---------|-----------|--------|---------|')
-
-  // CRC row
-  if (results.crc.js > 0) {
-    const crcWinner = results.crc.wasm > 0 && results.crc.wasm < results.crc.js ? 'WASM' : 'JS'
-    const crcSpeedup = results.crc.wasm > 0
-      ? Math.max(results.crc.js / results.crc.wasm, results.crc.wasm / results.crc.js).toFixed(2) + 'x'
-      : 'N/A'
-    lines.push(`| CRC-32 | ${results.crc.js.toFixed(2)} | ${results.crc.wasm > 0 ? results.crc.wasm.toFixed(2) : 'N/A'} | ${crcWinner} | ${crcSpeedup} |`)
+function measure (name, run) {
+  run()
+  const times = []
+  for (let i = 0; i < 5; i++) {
+    const start = performance.now()
+    run()
+    times.push(performance.now() - start)
   }
-
-  // Sender row
-  if (results.sender.js > 0 || results.sender.wasm > 0) {
-    const senderWinner = results.sender.wasm > 0 && results.sender.wasm < results.sender.js ? 'WASM' : 'JS'
-    const senderSpeedup = results.sender.wasm > 0 && results.sender.js > 0
-      ? Math.max(results.sender.js / results.sender.wasm, results.sender.wasm / results.sender.js).toFixed(2) + 'x'
-      : 'N/A'
-    lines.push(`| Sender | ${results.sender.js > 0 ? results.sender.js.toFixed(2) : 'Failed'} | ${results.sender.wasm > 0 ? results.sender.wasm.toFixed(2) : 'Failed'} | ${senderWinner} | ${senderSpeedup} |`)
-  }
-
-  // Receiver row
-  if (results.receiver.js > 0 || results.receiver.wasm > 0) {
-    const receiverWinner = results.receiver.wasm > 0 && results.receiver.wasm < results.receiver.js ? 'WASM' : 'JS'
-    const receiverSpeedup = results.receiver.wasm > 0 && results.receiver.js > 0
-      ? Math.max(results.receiver.js / results.receiver.wasm, results.receiver.wasm / results.receiver.js).toFixed(2) + 'x'
-      : 'N/A'
-    lines.push(`| Receiver | ${results.receiver.js > 0 ? results.receiver.js.toFixed(2) : 'Failed'} | ${results.receiver.wasm > 0 ? results.receiver.wasm.toFixed(2) : 'Failed'} | ${receiverWinner} | ${receiverSpeedup} |`)
-  }
-
-  lines.push('')
-  lines.push('## Analysis')
-  lines.push('')
-  lines.push('### Performance Differences')
-  lines.push('')
-  lines.push('The benchmark measures CPU-bound performance of ZMODEM protocol operations:')
-  lines.push('')
-  lines.push('1. **CRC Calculations**: CRC-32 checksums are computed for each data packet. This is a computationally intensive operation involving bit manipulation for each byte.')
-  lines.push('')
-  lines.push('2. **Sender Operations**: Includes ZDLE escaping, header encoding, subpacket creation, and CRC calculation.')
-  lines.push('')
-  lines.push('3. **Receiver Operations**: Includes ZDLE unescaping, header decoding, packet parsing, and CRC verification.')
-  lines.push('')
-  lines.push('### Why WASM is Faster')
-  lines.push('')
-  lines.push('**zmodem2-wasm** (compiled from Rust) demonstrates superior performance due to:')
-  lines.push('')
-  lines.push('- **Native-like execution**: WebAssembly runs at near-native speed with predictable performance')
-  lines.push('- **Efficient memory management**: Rust\'s ownership model eliminates garbage collection overhead')
-  lines.push('- **Optimized bit operations**: CRC calculations and byte manipulations are significantly faster in compiled code')
-  lines.push('- **No JIT warmup**: WASM modules are compiled ahead-of-time, avoiding runtime compilation')
-  lines.push('')
-  lines.push('### Why JS May Be Slower')
-  lines.push('')
-  lines.push('**zmodem2-js** (pure JavaScript) faces several performance challenges:')
-  lines.push('')
-  lines.push('- **JIT compilation overhead**: V8\'s JIT compiler needs time to optimize hot paths')
-  lines.push('- **Garbage collection**: Frequent Uint8Array allocations trigger GC pauses')
-  lines.push('- **Number representation**: JavaScript\'s IEEE 754 doubles are slower for bitwise operations')
-  lines.push('- **Dynamic typing**: Type checks and boxing/unboxing add runtime overhead')
-  lines.push('')
-  lines.push('### Recommendations')
-  lines.push('')
-  lines.push('1. **For high-throughput scenarios** (large file transfers, server-side processing): Use **zmodem2-wasm**')
-  lines.push('2. **For simplicity and compatibility**: Use **zmodem2-js** when WASM support is limited')
-  lines.push('3. **For browser applications**: Both work well, but WASM provides better performance for files > 1MB')
-  lines.push('')
-  lines.push('## Environment')
-  lines.push('')
-  lines.push(`- Node.js: ${process.version}`)
-  lines.push(`- Platform: ${process.platform} ${process.arch}`)
-  lines.push('')
-
-  return lines.join('\n')
+  const median = times.sort((a, b) => a - b)[2]
+  return `| ${name} | ${median.toFixed(2)} | ${(data.length / 1024 ** 2 * 1000 / median).toFixed(2)} |`
 }
 
-try {
-  runBenchmarks()
-} catch (err) {
-  console.error('Benchmark script failed:', err)
-  process.exit(1)
-}
+const report = [
+  '# ZMODEM benchmark', '',
+  `Node ${process.version}, ${process.platform} ${process.arch}. Median of five runs after one warm-up. Each run processes 10 MiB.`, '',
+  '| Operation | Median ms | MiB/s |', '| --- | ---: | ---: |',
+  measure('JS CRC-32', () => {
+    const crc = new Crc32()
+    crc.update(data)
+    assert.equal(crc.finalize(), 0x2b11d791)
+  }),
+  measure('JS in-memory transfer', () => transfer(false)),
+  measure('WASM in-memory transfer', () => transfer(true))
+].join('\n') + '\n'
+console.log(report)
+writeFileSync('benchmark-report.md', report)
