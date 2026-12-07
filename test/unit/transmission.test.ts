@@ -184,6 +184,14 @@ describe('Receiver', () => {
     expect(receiver.drainOutgoing()).toEqual(createZrinit(0).encode())
   })
 
+  it('requests an 8 KiB receive window on each handshake when streaming is disabled', () => {
+    const receiver = new Receiver({ streaming: false })
+    const bounded = createZrinit(8192).encode()
+    expect(receiver.drainOutgoing()).toEqual(bounded)
+    receiver.feedIncoming(new Header(Encoding.ZHEX, Frame.ZRQINIT).encode())
+    expect(receiver.drainOutgoing()).toEqual(bounded)
+  })
+
   it('drains only the remaining bytes after a partial advance', () => {
     const receiver = new Receiver()
     const initial = new Receiver().drainOutgoing()

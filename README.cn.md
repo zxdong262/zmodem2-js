@@ -38,6 +38,8 @@ npm install zmodem2
 
 ## 使用方法
 
+`new Receiver()` 默认通告连续传输。对于没有流控的串口连接，可用 `new Receiver({ streaming: false })` 通告 8 KiB 接收窗口。
+
 ### ES 模块 (ESM) — 推荐用于打包器
 
 适用于支持摇树优化的现代打包器（如 webpack、rollup、vite 等）：
