@@ -587,6 +587,7 @@ export class Sender {
  * ZMODEM receiver state machine.
  */
 export class Receiver {
+  private readonly receiveBufferSize: number
   private state: RecvState = RecvState.SessionBegin
   private count: number = 0
   private repeatedOffer = false
@@ -614,8 +615,10 @@ export class Receiver {
 
   /**
    * Creates a new receiver instance.
+   * Set streaming to false to request an ACK boundary every 8 KiB on links without flow control.
    */
-  constructor () {
+  constructor ({ streaming = true } = {}) {
+    this.receiveBufferSize = streaming ? 0 : SUBPACKET_MAX_SIZE
     this.queueZrinit()
   }
 
@@ -800,8 +803,7 @@ export class Receiver {
   }
 
   private queueZrinit (): void {
-    // Zero lets sz stream successive subpackets without waiting for an ACK every 8 KiB.
-    const header = createZrinit(0, Zrinit.CANFDX | Zrinit.CANOVIO | Zrinit.CANFC32).encode()
+    const header = createZrinit(this.receiveBufferSize, Zrinit.CANFDX | Zrinit.CANOVIO | Zrinit.CANFC32).encode()
     this.outgoing.clear()
     this.outgoing.extend(header)
     this.outgoingOffset = 0

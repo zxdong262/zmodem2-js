@@ -37,6 +37,8 @@ This package provides multiple output formats to suit different use cases:
 
 ## Usage
 
+`new Receiver()` advertises continuous streaming. For a serial link without flow control, use `new Receiver({ streaming: false })` to advertise an 8 KiB receive window.
+
 ### ES Modules (ESM) - Recommended for bundlers
 
 For use with modern bundlers (webpack, rollup, vite, etc.) that support tree shaking:
