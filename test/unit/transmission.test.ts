@@ -179,16 +179,9 @@ describe('Receiver', () => {
     expect(receiver.pollEvent()).toBeNull()
   })
 
-  it('should create receiver with ZRINIT queued', () => {
+  it('advertises continuous streaming in the initial ZRINIT', () => {
     const receiver = new Receiver()
-    const outgoing = receiver.drainOutgoing()
-    expect(outgoing.length).toBeGreaterThan(0)
-
-    // Should start with ZPAD ZPAD ZDLE ZHEX
-    expect(outgoing[0]).toBe(0x2a) // ZPAD
-    expect(outgoing[1]).toBe(0x2a) // ZPAD
-    expect(outgoing[2]).toBe(0x18) // ZDLE
-    expect(outgoing[3]).toBe(0x42) // ZHEX
+    expect(receiver.drainOutgoing()).toEqual(createZrinit(0).encode())
   })
 
   it('drains only the remaining bytes after a partial advance', () => {

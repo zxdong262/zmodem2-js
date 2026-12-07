@@ -800,8 +800,8 @@ export class Receiver {
   }
 
   private queueZrinit (): void {
-    // Include CANOVIO flag to enable overlapped I/O for better throughput
-    const header = createZrinit(SUBPACKET_MAX_SIZE, Zrinit.CANFDX | Zrinit.CANOVIO | Zrinit.CANFC32).encode()
+    // Zero lets sz stream successive subpackets without waiting for an ACK every 8 KiB.
+    const header = createZrinit(0, Zrinit.CANFDX | Zrinit.CANOVIO | Zrinit.CANFC32).encode()
     this.outgoing.clear()
     this.outgoing.extend(header)
     this.outgoingOffset = 0
